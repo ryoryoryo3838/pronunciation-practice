@@ -26,8 +26,14 @@ import store
 PORT = int(os.environ.get("PRON_GUI_PORT", "8792"))
 HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 TOKEN = secrets.token_urlsafe(24)
-state = {"rec": None, "proc": None, "analyzing": None, "message": "", "preparing": set()}
+state = {"rec": None, "proc": None, "analyzing": None, "message": "", "preparing": set(), "again": set()}
 lock = threading.Lock()
+
+
+def _audio(path):
+    """Audio files change in place (a script edit regenerates its model reading under the same URL), so the
+    browser must revalidate every time instead of replaying a stale copy."""
+    return FileResponse(path, headers={"Cache-Control": "no-cache"})
 
 
 def _json_error(msg: str, code: int = 400):
@@ -51,20 +57,31 @@ def _lines(slide: str) -> list[str]:
 
 def _prepare(slide: str):
     """Model readings for every line, in the background (cached; the MCP server does the same)."""
-    if not reference.available() or slide in state["preparing"]:
+    if not reference.available():
         return
+    with lock:
+        if slide in state["preparing"]:  # a run is in progress: make it go round once more with the new text
+            state["again"].add(slide)
+            return
+        state["preparing"].add(slide)
 
     def work():
         import analyze
 
-        state["preparing"].add(slide)
         try:
-            for i, line in enumerate(_lines(slide), 1):
-                analyze.reference_line(line, i)
+            while True:
+                for i, line in enumerate(_lines(slide), 1):
+                    analyze.reference_line(line, i)
+                with lock:
+                    if slide not in state["again"]:
+                        state["preparing"].discard(slide)
+                        return
+                    state["again"].discard(slide)
         except Exception as e:
             state["message"] = f"お手本の生成に失敗: {e}"
-        finally:
-            state["preparing"].discard(slide)
+            with lock:
+                state["preparing"].discard(slide)
+                state["again"].discard(slide)
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -180,7 +197,7 @@ async def audio(request):
     row = con.execute("SELECT audio_file FROM recordings WHERE id = ?", (request.path_params["rid"],)).fetchone()
     con.close()
     path = row and store.DATA / "audio" / row["audio_file"]
-    return FileResponse(path) if path and path.exists() else _json_error("not found", 404)
+    return _audio(path) if path and path.exists() else _json_error("not found", 404)
 
 
 async def model_audio(request):
@@ -188,7 +205,7 @@ async def model_audio(request):
     if slide not in store.scripts() or not 1 <= line <= len(_lines(slide)):
         return _json_error("not found", 404)
     path = store.DATA / "reference" / f"{reference.key(_lines(slide)[line - 1])}.wav"
-    return FileResponse(path) if path.exists() else _json_error("not ready", 404)
+    return _audio(path) if path.exists() else _json_error("not ready", 404)
 
 
 def _recording(rid: str):
@@ -357,7 +374,7 @@ async def api_retake_stop(request):
 
 async def retake_audio(request):
     path = state.get("retake_file")
-    return FileResponse(path) if path and Path(path).exists() else _json_error("not found", 404)
+    return _audio(path) if path and Path(path).exists() else _json_error("not found", 404)
 
 
 async def model_for_recording(request):
@@ -368,7 +385,7 @@ async def model_for_recording(request):
     lines = store.script_lines(row["script"])
     if not 1 <= line <= len(lines):
         return _json_error("not found", 404)
-    return FileResponse(await run_in_threadpool(reference.line_audio, lines[line - 1]))
+    return _audio(await run_in_threadpool(reference.line_audio, lines[line - 1]))
 
 
 async def api_script_preview(request):
