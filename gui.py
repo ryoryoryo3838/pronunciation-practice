@@ -296,7 +296,7 @@ def _view_line(ln: dict) -> dict:
             advice.append({"text": t, "kind": c["kind"], "start_ms": c.get("start_ms")})
     it, ref = ln["intonation"], ln.get("reference") or {}
     return {
-        "line": ln["line"], "text": ln["text"], "s": ln["start_ms"], "e": ln["end_ms"],
+        "line": ln["line"], "text": ln["text"], "key": reference.key(ln["text"]), "s": ln["start_ms"], "e": ln["end_ms"],
         "total": ln["scores"].get("total"), "words": words, "advice": advice,
         "flat": any(c["kind"] == "flat_pitch" for c in coach),
         "pauses": ln["delivery"]["pauses"],
@@ -440,7 +440,7 @@ async def api_script_get(request):
         return _json_error("not found", 404)
     text = store.scripts()[slide].read_text(encoding="utf-8")
     return JSONResponse({"slide_id": slide, "text": text, "lines": [
-        {"text": t, "ready": (store.DATA / "reference" / f"{reference.key(t)}.json").exists()}
+        {"text": t, "key": reference.key(t), "ready": (store.DATA / "reference" / f"{reference.key(t)}.json").exists()}
         for t in store.script_lines(text)]})
 
 
@@ -713,7 +713,8 @@ async function playSeq(btn,items,tag){
 }
 $("model").onclick=()=>{
   const sc=S.scripts.find(s=>s.slide===$("script").value);
-  playSeq($("model"),Array.from({length:sc.lines},(_,i)=>[`/model/${encodeURIComponent(sc.slide)}/${i+1}`,0,null]),"model");
+  const keys=SC&&SC.slide_id===sc.slide?SC.lines.map(l=>l.key):[];
+  playSeq($("model"),Array.from({length:sc.lines},(_,i)=>[`/model/${encodeURIComponent(sc.slide)}/${i+1}?v=${keys[i]||Date.now()}`,0,null]),"model");
 };
 function showScores(o,id){
   const k=[["総合","total"],["正確さ","accuracy"],["流暢さ","fluency"],["韻律","prosodic"]];
@@ -803,7 +804,7 @@ async function openAnalysis(id){
   const k=[["総合","total"],["正確さ","accuracy"],["流暢さ","fluency"],["韻律","prosodic"]];
   $("an-scores").innerHTML=k.map(([n,x])=>`<div class="score"><b>${(d.overall[x]*100).toFixed(0)}</b><span>${n}</span></div>`).join("");
   $("an-lines").innerHTML=d.lines.map(l=>{
-    const self=`/audio/${rid}|${l.s/1000}|${l.e/1000+0.15}`, model=`/model-for/${rid}/${l.line}|0|`;
+    const self=`/audio/${rid}|${l.s/1000}|${l.e/1000+0.15}`, model=`/model-for/${rid}/${l.line}?v=${l.key}|0|`;
     return `<section class="card"><div class="ln-head"><span class="n">${l.line}</span><span class="txt">${esc(l.text)}</span>
       <span class="sc">${l.total!=null?(l.total*100).toFixed(0):"–"}</span></div>
       <div class="ln-meta"><button class="chip lseg" data-src="${self}">▶ 自分</button>
@@ -818,7 +819,7 @@ async function openAnalysis(id){
 function renderRetake(line){
   const st=RT[line], l=st.view, orig=AN.lines.find(x=>x.line===line), box=$(`rt-${line}`);
   const pct=v=>v!=null?(v*100).toFixed(0):"–", d=(st.view.total-orig.total)*100;
-  const self=`/retake-audio?v=${st.n}|${l.s/1000}|${l.e/1000+0.15}`, model=`/model-for/${encodeURIComponent(AN.id)}/${line}|0|`;
+  const self=`/retake-audio?v=${st.n}|${l.s/1000}|${l.e/1000+0.15}`, model=`/model-for/${encodeURIComponent(AN.id)}/${line}?v=${orig.key}|0|`;
   box.innerHTML=`<div class="rt-head"><b>録り直し</b>
       <span class="trail">元 ${pct(orig.total)} → ${st.scores.map(pct).join(" → ")}</span>
       <span class="delta ${d>=0?"up":"down"}">${d>=0?"+":""}${d.toFixed(0)}</span></div>
@@ -851,7 +852,7 @@ $("an-lines").onclick=e=>{
   if(b.classList.contains("lseg")){const items=[parse(b.dataset.src)]; if(b.dataset.then) items.push(parse(b.dataset.then)); return playSeq(b,items)}
   const line=+b.dataset.line, l=b.dataset.src==="retake"?RT[line].view:AN.lines.find(x=>x.line===line), w=l.words[b.dataset.k], items=[];
   const self=[selfSrc(b.dataset.src,l),Math.max(0,w.s/1000-0.05),w.e/1000+0.08];
-  const model=w.ref_s!=null?[`/model-for/${rid}/${line}`,Math.max(0,w.ref_s/1000-0.05),w.ref_e/1000+0.08]:null;
+  const model=w.ref_s!=null?[`/model-for/${rid}/${line}?v=${l.key}`,Math.max(0,w.ref_s/1000-0.05),w.ref_e/1000+0.08]:null;
   if(mode!=="model") items.push(self); if(mode!=="self"&&model) items.push(model);
   if(items.length) playSeq(b,items);
 };
