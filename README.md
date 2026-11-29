@@ -8,7 +8,7 @@
 
 ## 始め方
 
-Linux と PipeWire（録音に `pw-record`）、[uv](https://docs.astral.sh/uv/) が必要。
+[uv](https://docs.astral.sh/uv/) と ffmpeg が必要。録音はブラウザのマイクで行うので、PC でもスマホ（Tailscale 経由）でも使える。
 
 ```sh
 git clone https://github.com/ryoryoryo3838/pronunciation-practice.git

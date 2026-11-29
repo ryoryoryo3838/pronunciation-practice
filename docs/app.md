@@ -6,6 +6,19 @@
 uv run python gui.py      # http://127.0.0.1:8792/ が開く（PRON_GUI_PORT で変更可）
 ```
 
+録音はブラウザのマイクで行い、停止すると音声を送って解析する（Chrome は WebM、Safari は MP4。読み込みに ffmpeg を使う）。ブラウザの雑音除去・自動音量調整は切って録る。
+
+## スマホで使う（Tailscale）
+
+スマホのブラウザでマイクを使うには HTTPS が要る。Tailscale の `tailscale serve` で、tailnet の中だけで使える HTTPS の入口を作る（インターネットには公開されない）。
+
+```sh
+tailscale serve --bg --https=8792 http://127.0.0.1:8792   # 一度だけ。やめるときは --https=8792 off
+uv run python gui.py
+```
+
+スマホ（同じ tailnet に参加）で `https://<この PC の名前>.<tailnet>.ts.net:8792/` を開く。URL は起動時に表示される。録音中は画面が消えないようにしている（対応ブラウザのみ）。この PC の Tailscale 名は自動で受け付ける。別名で開く場合は `PRON_GUI_HOSTS=名前:ポート` を足す。
+
 ## 流れ
 
 1. 「＋ 原稿」で原稿を登録する（お手本の生成が始まる）。
@@ -53,5 +66,6 @@ uv run python pron.py list
 ## 保存先と安全性
 
 - 結果は `data/pron.db`（SQLite）、音声は `data/audio/`。保存先は `PRON_DATA_DIR`、原稿の置き場は `PRON_SLIDES_DIR` で変えられる。
-- GUI は 127.0.0.1 だけで待ち受け、起動ごとの使い捨てトークンと Host ヘッダーを確かめる。ほかのウェブページから録音を始めたり消したりはできない。
-- 録音には PipeWire の `pw-record` を使う（Linux）。
+- GUI は 127.0.0.1 だけで待ち受け（tailnet からは `tailscale serve` 経由）、起動ごとの使い捨てトークンと Host ヘッダーを確かめる。ほかのウェブページから録音を始めたり消したりはできない。
+- CLI の録音だけは PipeWire の `pw-record` を使う（Linux）。
+- tailnet から開ける人は、このページの操作（録音・削除など）がすべてできる。tailnet に他人の端末を入れている場合は注意する。

@@ -7,9 +7,9 @@ token, so other web pages cannot start recordings or delete takes through the br
 import json
 import os
 import secrets
+import subprocess
 import tempfile
 import threading
-import time
 import webbrowser
 from pathlib import Path
 
@@ -24,9 +24,24 @@ import reference
 import store
 
 PORT = int(os.environ.get("PRON_GUI_PORT", "8792"))
-HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+def _tailnet_names() -> set[str]:
+    """This machine's Tailscale name, so the page also works through `tailscale serve` (HTTPS, tailnet only)."""
+    try:
+        out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=5).stdout
+        name = json.loads(out)["Self"]["DNSName"].rstrip(".")
+    except Exception:
+        return set()
+    return {name, f"{name}:{PORT}"} if name else set()
+
+
+HOSTS = ({f"127.0.0.1:{PORT}", f"localhost:{PORT}"} | _tailnet_names()
+         | {h for h in os.environ.get("PRON_GUI_HOSTS", "").split(",") if h})
+# Recordings come from the browser (MediaRecorder): Chrome/Firefox send WebM or Ogg Opus, Safari MP4/AAC.
+AUDIO_TYPES = {"audio/webm": ".webm", "audio/ogg": ".ogg", "audio/mp4": ".m4a", "audio/aac": ".m4a",
+               "audio/wav": ".wav", "audio/x-wav": ".wav"}
+MAX_UPLOAD = 100 * 1024 * 1024  # ~1.5 h of 128 kbit/s Opus
 TOKEN = secrets.token_urlsafe(24)
-state = {"rec": None, "proc": None, "analyzing": None, "message": "", "preparing": set(), "again": set()}
+state = {"analyzing": None, "message": "", "preparing": set(), "again": set()}
 lock = threading.Lock()
 
 
@@ -96,11 +111,9 @@ async def api_state(request):
         lines = _lines(slide)
         ready = sum((store.DATA / "reference" / f"{reference.key(t)}.json").exists() for t in lines)
         scripts.append({"slide": slide, "lines": len(lines), "reference_ready": ready})
-    rec = state["rec"]
     return JSONResponse({
         "scripts": scripts,
         "reference_available": reference.available(),
-        "recording": rec and {"id": rec["id"], "slide": rec["slide"], "elapsed": time.monotonic() - rec["t0"]},
         "analyzing": state["analyzing"],
         "message": state["message"],
         "staged": store.staged(),
@@ -130,59 +143,53 @@ async def api_prepare(request):
     return JSONResponse({"ok": True})
 
 
-async def api_start(request):
-    slide = (await request.json()).get("slide")
+async def _upload(request) -> tuple[bytes, str]:
+    """The recorded audio sent as the raw request body; returns (bytes, file extension)."""
+    ext = AUDIO_TYPES.get(request.headers.get("content-type", "").split(";")[0].strip().lower())
+    if ext is None:
+        raise ValueError("この形式の音声は受け付けていません")
+    if int(request.headers.get("content-length") or 0) > MAX_UPLOAD:
+        raise ValueError("録音が長すぎます")
+    body = await request.body()
+    if not body or len(body) > MAX_UPLOAD:
+        raise ValueError("録音が空か、長すぎます")
+    return body, ext
+
+
+async def api_take(request):
+    """A whole take recorded in the browser: store it as a recording of the chosen script and analyse it."""
+    slide = request.query_params.get("slide")
     if slide not in store.scripts():
         return _json_error("unknown script")
-    with lock:
-        if state["proc"] is not None or state.get("retake_proc") is not None:
-            return _json_error("already recording", 409)
-        con = store.connect()
-        rid, script, audio = pron._register(con, str(store.scripts()[slide]), None, None)
-        con.close()
-        state["proc"] = pron.start_recording(store.DATA / "audio" / audio)
-        state["rec"] = {"id": rid, "slide": slide, "script": script, "audio": audio, "t0": time.monotonic()}
-        state["message"] = ""
-    _prepare(slide)
-    return JSONResponse({"id": rid})
+    try:
+        body, ext = await _upload(request)
+    except ValueError as e:
+        return _json_error(str(e))
+    con = store.connect()
+    rid, script, audio = pron._register(con, str(store.scripts()[slide]), None, None, ext)
+    con.close()
+    (store.DATA / "audio" / audio).write_bytes(body)
 
-
-def _stop():
-    with lock:
-        proc, rec = state["proc"], state["rec"]
-        if proc is None:
-            return None
-        state["proc"], state["rec"] = None, None
-    ok = pron.stop_recording(proc, store.DATA / "audio" / rec["audio"])
-    if not ok:
-        con = store.connect()
-        store.set_status(con, rec["id"], "failed", error="recording file is empty")
-        state["message"] = "録音に失敗しました（マイクを確認してください）"
-        return rec
+    state["analyzing"], state["message"] = rid, ""  # set before replying so the page sees no idle gap
 
     def work():
-        state["analyzing"] = rec["id"]
         con = store.connect()  # sqlite connections stay in the thread that made them
         try:
-            pron._analyse(con, rec["id"], rec["script"], rec["audio"])
-            state["message"] = f"{rec['id']} の解析が終わりました。ChatGPT に「最新の発音分析を見て」と頼めます"
+            pron._analyse(con, rid, script, audio)
+            state["message"] = f"{rid} の解析が終わりました"
         except (Exception, SystemExit) as e:
             state["message"] = f"解析に失敗: {e}"
         finally:
             state["analyzing"] = None
 
     threading.Thread(target=work, daemon=True).start()
-    return rec
-
-
-async def api_stop(request):
-    rec = _stop()
-    return JSONResponse({"id": rec and rec["id"]})
+    _prepare(slide)
+    return JSONResponse({"id": rid})
 
 
 async def api_delete(request):
     rid = (await request.json()).get("id")
-    if rid in (state["analyzing"], (state["rec"] or {}).get("id")):
+    if rid == state["analyzing"]:
         return _json_error("この録音は処理中です", 409)
     con = store.connect()
     ok = store.delete(con, rid)
@@ -324,22 +331,6 @@ def _drop_retake_file():
         state["retake_file"] = None
 
 
-async def api_retake_start(request):
-    body = await request.json()
-    row, line = _recording(str(body.get("rid"))), body.get("line")
-    if row is None or not isinstance(line, int) or not 1 <= line <= len(store.script_lines(row["script"])):
-        return _json_error("not found", 404)
-    with lock:
-        if state["proc"] is not None or state.get("retake_proc") is not None:
-            return _json_error("録音中です", 409)
-        _drop_retake_file()
-        fd, path = tempfile.mkstemp(prefix="pron-retake-", suffix=".wav")
-        os.close(fd)
-        state["retake_file"], state["retake_text"], state["retake_line"] = path, store.script_lines(row["script"])[line - 1], line
-        state["retake_proc"] = pron.start_recording(Path(path))
-    return JSONResponse({"ok": True})
-
-
 def _score_retake(path: str, text: str, line: int) -> dict:
     import analyze
 
@@ -354,17 +345,24 @@ def _score_retake(path: str, text: str, line: int) -> dict:
     return seg
 
 
-async def api_retake_stop(request):
-    with lock:
-        proc, state["retake_proc"] = state.get("retake_proc"), None
-    if proc is None:
-        return _json_error("録音していません", 409)
-    path, text, line = state["retake_file"], state["retake_text"], state["retake_line"]
-    if not pron.stop_recording(proc, Path(path)):
-        _drop_retake_file()
-        return _json_error("録音に失敗しました（マイクを確認してください）")
+async def api_retake(request):
+    """One sentence re-recorded in the browser: scored on the spot; only the latest file is kept, in /tmp."""
+    row, line = _recording(request.query_params.get("rid", "")), request.query_params.get("line", "")
+    lines = store.script_lines(row["script"]) if row else []
+    if not line.isdigit() or not 1 <= int(line) <= len(lines):
+        return _json_error("not found", 404)
     try:
-        seg = await run_in_threadpool(_score_retake, path, text, line)
+        body, ext = await _upload(request)
+    except ValueError as e:
+        return _json_error(str(e))
+    with lock:
+        _drop_retake_file()
+        fd, path = tempfile.mkstemp(prefix="pron-retake-", suffix=ext)
+        with os.fdopen(fd, "wb") as f:
+            f.write(body)
+        state["retake_file"] = path
+    try:
+        seg = await run_in_threadpool(_score_retake, path, lines[int(line) - 1], int(line))
     except Exception as e:
         _drop_retake_file()
         return _json_error(str(e))
@@ -449,14 +447,12 @@ app = Starlette(routes=[
     Route("/api/state", _guarded(api_state)),
     Route("/api/history", _guarded(api_history)),
     Route("/api/prepare", _guarded(api_prepare), methods=["POST"]),
-    Route("/api/start", _guarded(api_start), methods=["POST"]),
-    Route("/api/stop", _guarded(api_stop), methods=["POST"]),
+    Route("/api/takes", _guarded(api_take), methods=["POST"]),
     Route("/api/delete", _guarded(api_delete), methods=["POST"]),
     Route("/audio/{rid}", _guarded(audio)),
     Route("/model/{slide}/{line:int}", _guarded(model_audio)),
     Route("/api/analysis/{rid}", _guarded(api_analysis)),
-    Route("/api/retake/start", _guarded(api_retake_start), methods=["POST"]),
-    Route("/api/retake/stop", _guarded(api_retake_stop), methods=["POST"]),
+    Route("/api/retake", _guarded(api_retake), methods=["POST"]),
     Route("/retake-audio", _guarded(retake_audio)),
     Route("/api/scripts/preview", _guarded(api_script_preview), methods=["POST"]),
     Route("/api/scripts/save", _guarded(api_script_save), methods=["POST"]),
@@ -508,7 +504,8 @@ h2{font-size:15px;margin:0 0 12px}
 table{width:100%;border-collapse:collapse;font-size:14px}
 td{padding:10px 6px;border-top:1px solid var(--line);vertical-align:middle}
 td.num{font-variant-numeric:tabular-nums;text-align:right;font-weight:600}
-.st{font-size:12px;border-radius:999px;padding:2px 8px;background:var(--bg);color:var(--sub)}
+.st{font-size:12px;border-radius:999px;padding:2px 8px;background:var(--bg);color:var(--sub);white-space:nowrap}
+td.nw{white-space:nowrap}
 .st.completed{color:var(--ok)}.st.failed{color:var(--red2)}.st.analyzing,.st.recording{color:var(--warn)}
 .icon{border:0;background:transparent;color:var(--sub);cursor:pointer;font-size:15px;padding:4px 8px;border-radius:8px}
 .icon:hover{background:var(--bg);color:var(--ink)}.icon.del:hover{color:var(--red2)}
@@ -521,6 +518,7 @@ border-radius:999px;padding:4px 11px;cursor:pointer;white-space:nowrap}.chip:hov
 .seg{display:inline-flex;gap:4px;background:var(--card);border-radius:999px;padding:3px;box-shadow:var(--shadow)}
 .seg .chip{border:0}
 .seg-label{font-size:12px;color:var(--sub)}
+.segwrap{display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap}
 .legend{font-size:12px;color:var(--sub);margin:0 0 16px;line-height:1.8}
 .legend i{font-style:normal;padding:0 2px}
 .ln-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-bottom:6px}
@@ -621,10 +619,10 @@ line.mid{stroke:var(--line);stroke-width:1}
   <div class="top">
     <button class="ghost" id="back">← 戻る</button>
     <h1 id="an-title"></h1>
-    <span class="seg-label" id="seg-label">語をクリックしたときの再生</span>
+    <span class="segwrap"><span class="seg-label" id="seg-label">語をクリックしたときの再生</span>
     <span class="seg" role="group" aria-labelledby="seg-label">
       <button class="chip" data-mode="self">自分</button><button class="chip" data-mode="model">お手本</button><button class="chip on" data-mode="both">両方</button>
-    </span>
+    </span></span>
   </div>
   <div class="scores" id="an-scores" style="margin:0 0 16px"></div>
   <p class="legend">語をクリックすると、その語だけを再生します（上の切り替えで 自分 / お手本 / 両方）。
@@ -659,6 +657,25 @@ const post=(url,body)=>fetch(url,{method:"POST",headers:{"content-type":"applica
 const fmt=s=>`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,"0")}`;
 let S=null, lastBusy=undefined, playing=null, scriptKey="", stagedAt=null, finished=null;
 
+// ---- microphone: recorded in this browser (PC or phone) and uploaded when stopped
+let REC=null;  // {kind:"take"|"retake", t0, stop, slide?, line?}
+async function micStart(){
+  if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)
+    throw new Error("このページではマイクを使えません。localhost か、tailscale serve の https:// の URL で開いてください");
+  // raw signal: browser noise suppression / AGC would distort what is being measured
+  const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}});
+  const mime=["audio/webm;codecs=opus","audio/mp4","audio/ogg;codecs=opus","audio/webm"].find(t=>MediaRecorder.isTypeSupported(t));
+  const mr=new MediaRecorder(stream,mime?{mimeType:mime,audioBitsPerSecond:128000}:{}), chunks=[];
+  mr.ondataavailable=e=>{if(e.data.size) chunks.push(e.data)};
+  mr.start(1000);
+  let wake=null; try{wake=await navigator.wakeLock?.request("screen")}catch{}  // keep a phone screen on through a long take
+  return ()=>new Promise(res=>{mr.onstop=()=>{stream.getTracks().forEach(t=>t.stop()); wake?.release().catch(()=>{});
+    res(new Blob(chunks,{type:(mr.mimeType||mime||"audio/webm").split(";")[0]}))}; mr.stop()});
+}
+const upload=(url,blob)=>fetch(url,{method:"POST",headers:{"x-token":TOKEN,"content-type":blob.type},body:blob})
+  .then(r=>r.json()).catch(()=>({error:"送信できませんでした"}));
+setInterval(()=>{if(REC?.kind==="take") $("timer").textContent=fmt((Date.now()-REC.t0)/1000)},250);
+
 async function refresh(){
   S=await (await fetch("/api/state")).json();
   const sel=$("script"), cur=sel.value, key=S.scripts.map(s=>s.slide).join("|");
@@ -670,7 +687,7 @@ async function refresh(){
     prepare();
   }
   // A script sent from ChatGPT (prepare_practice) becomes the selection, unless a take is running.
-  if(S.staged && S.staged.at!==stagedAt && !S.recording && !scEditMode && S.scripts.some(s=>s.slide===S.staged.slide_id)){
+  if(S.staged && S.staged.at!==stagedAt && !REC && !scEditMode && S.scripts.some(s=>s.slide===S.staged.slide_id)){
     stagedAt=S.staged.at; sel.value=S.staged.slide_id; prepare();
   }
   const fromGpt=S.staged && S.staged.slide_id===sel.value;
@@ -680,19 +697,27 @@ async function refresh(){
   else if(sc){const done=sc.reference_ready===sc.lines;
     ref.textContent=done?"お手本 準備完了":`お手本 生成中 ${sc.reference_ready}/${sc.lines}`;
     ref.className="pill"+(done?" ok":"");$("model").disabled=!done&&playing!=="model"}
-  const rec=$("rec"), on=!!S.recording;
+  const rec=$("rec"), on=REC?.kind==="take";
   rec.classList.toggle("on",on); rec.setAttribute("aria-label",on?"停止":"録音開始");
-  rec.disabled=!on&&(!!S.analyzing||!sc); sel.disabled=on||scEditMode;
-  $("timer").textContent=fmt(on?S.recording.elapsed:0);
-  $("hint").textContent=on?`録音中 · ${S.recording.id} · もう一度押すと停止`:
+  rec.disabled=!on&&(!!S.analyzing||!sc||!!REC); sel.disabled=!!REC||scEditMode;
+  if(!on) $("timer").textContent=fmt(0);
+  $("hint").textContent=on?"録音中 · もう一度押すと停止":
     S.analyzing?`解析中… ${S.analyzing}`:(S.message||"ボタンを押すと録音を始めます");
-  const busy=(S.recording&&S.recording.id)||S.analyzing||null;
+  const busy=S.analyzing||null;
   if(busy!==lastBusy){if(lastBusy&&!busy) finished=lastBusy; lastBusy=busy; loadHistory()}
 }
 function prepare(){const v=$("script").value; if(v) post("/api/prepare",{slide:v}); loadScript(true)}
 $("script").onchange=prepare;
 $("rec").onclick=async()=>{
-  if(S.recording) await post("/api/stop"); else {$("scores").hidden=true; await post("/api/start",{slide:$("script").value})}
+  if(REC?.kind==="take"){
+    const r=REC; REC=null; $("rec").disabled=true; $("hint").textContent="送信中…";
+    const res=await upload(`/api/takes?slide=${encodeURIComponent(r.slide)}`,await r.stop());
+    if(res.error) alert(res.error);
+    return refresh();
+  }
+  if(REC) return;
+  $("scores").hidden=true; stopPlay();
+  try{REC={kind:"take",slide:$("script").value,t0:Date.now(),stop:await micStart()}}catch(e){alert(e.message||e)}
   refresh();
 };
 // One player for everything; a new press stops whatever is playing.
@@ -726,12 +751,12 @@ async function loadHistory(){
   const rows=await (await fetch("/api/history")).json();
   // Scores only for the take that just finished, not for whatever was recorded last time.
   const done=rows.find(r=>r.id===finished);
-  if(done?.overall && !S?.recording) showScores(done.overall,done.id);
+  if(done?.overall && !REC) showScores(done.overall,done.id);
   $("history").innerHTML=rows.length?rows.map(r=>{
     const d=new Date(r.created_at), when=`${d.getMonth()+1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2,"0")}`;
     const tot=r.overall?(r.overall.total*100).toFixed(0):"–", len=r.duration_ms?fmt(r.duration_ms/1000):"";
     const st={completed:"完了",failed:"失敗",analyzing:"解析中",recording:"録音中"}[r.status], id=esc(r.id);
-    return `<tr><td>${when}</td><td>${id}</td><td class="hide">${len}</td>
+    return `<tr><td class="hide">${when}</td><td class="nw">${id}</td><td class="hide">${len}</td>
       <td><span class="st ${r.status}">${st}</span>${r.error?`<div class="err">${esc(r.error.slice(0,60))}</div>`:""}</td>
       <td class="num">${tot}</td>
       <td style="text-align:right;white-space:nowrap">
@@ -795,7 +820,7 @@ function wordsHTML(l,src){
       <span class="t">${esc(w.w)}</span><span class="x">${ipa(w.exp)}</span><span class="x h">${ipa(w.heard)}</span>
       <span class="note">${note}</span></button>${pz}`}).join("");
 }
-const RT={}; let rtLine=null, rtTimer=null;
+const RT={}; let rtTimer=null;
 const selfSrc=(src,l)=>src==="retake"?`/retake-audio?v=${RT[l.line].n}`:`/audio/${encodeURIComponent(AN.id)}`;
 async function openAnalysis(id){
   const d=await (await fetch(`/api/analysis/${encodeURIComponent(id)}`)).json(); if(d.error) return alert(d.error);
@@ -830,21 +855,21 @@ function renderRetake(line){
   box.hidden=false;
 }
 async function retake(btn,line){
-  if(rtLine===line){  // second press: stop, then score this one sentence
-    clearInterval(rtTimer); btn.disabled=true; btn.textContent="解析中…";
-    const r=await post("/api/retake/stop",{});
-    rtLine=null; btn.disabled=false; btn.classList.remove("on"); btn.textContent="● もう一度録る";
+  if(REC?.kind==="retake"&&REC.line===line){  // second press: stop, then score this one sentence
+    clearInterval(rtTimer); const r=REC; REC=null; btn.disabled=true; btn.textContent="解析中…";
+    const res=await upload(`/api/retake?rid=${encodeURIComponent(AN.id)}&line=${line}`,await r.stop());
+    btn.disabled=false; btn.classList.remove("on"); btn.textContent="● もう一度録る";
     document.querySelectorAll(".chip.retake").forEach(b=>b.disabled=false);
-    if(r.error){const box=$(`rt-${line}`); box.hidden=false; box.innerHTML=`<div class="err">${esc(r.error)}</div>`; return}
-    const st=RT[line]||(RT[line]={scores:[]}); st.view=r.line; st.n=r.n; st.scores.push(r.line.total); renderRetake(line);
+    if(res.error){const box=$(`rt-${line}`); box.hidden=false; box.innerHTML=`<div class="err">${esc(res.error)}</div>`; return}
+    const st=RT[line]||(RT[line]={scores:[]}); st.view=res.line; st.n=res.n; st.scores.push(res.line.total); renderRetake(line);
     return;
   }
-  if(rtLine!==null||S?.recording) return;
+  if(REC) return;
   stopPlay();
-  const r=await post("/api/retake/start",{rid:AN.id,line}); if(r.error) return alert(r.error);
-  rtLine=line; const t0=Date.now(); btn.classList.add("on");
+  try{REC={kind:"retake",line,t0:Date.now(),stop:await micStart()}}catch(e){return alert(e.message||e)}
+  btn.classList.add("on");
   document.querySelectorAll(".chip.retake").forEach(b=>b.disabled=b!==btn);
-  const tick=()=>btn.textContent=`■ 停止 ${fmt((Date.now()-t0)/1000)}`; tick(); rtTimer=setInterval(tick,250);
+  const tick=()=>btn.textContent=`■ 停止 ${fmt((Date.now()-REC.t0)/1000)}`; tick(); rtTimer=setInterval(tick,250);
 }
 $("an-lines").onclick=e=>{
   const b=e.target.closest("button"); if(!b||!AN) return; const rid=encodeURIComponent(AN.id);
@@ -904,7 +929,7 @@ async function loadScript(force){
 function setEdit(on){
   scEditMode=on; const t=$("sc-text");
   t.contentEditable=on?"plaintext-only":"false"; t.classList.toggle("editing",on); t.setAttribute("aria-readonly",String(!on));
-  $("sc-edit").hidden=on; $("sc-ok").hidden=!on; $("sc-cancel").hidden=!on; $("script").disabled=on||!!S?.recording;
+  $("sc-edit").hidden=on; $("sc-ok").hidden=!on; $("sc-cancel").hidden=!on; $("script").disabled=on||!!REC;
   if(on){t.focus(); const r=document.createRange(); r.selectNodeContents(t); r.collapse(false);
     const sel=getSelection(); sel.removeAllRanges(); sel.addRange(r)}
 }
@@ -931,15 +956,17 @@ if(location.hash.length>1) openAnalysis(decodeURIComponent(location.hash.slice(1
 
 
 def main():
+    # retakes are never kept: clear any left behind by a crash or a hard kill
+    for stale in Path(tempfile.gettempdir()).glob("pron-retake-*"):
+        stale.unlink(missing_ok=True)
     url = f"http://127.0.0.1:{PORT}/"
     threading.Timer(1.0, webbrowser.open, (url,)).start()
     print(f"発音練習レコーダー: {url}  (Ctrl+C で終了)")
+    for name in sorted(h for h in HOSTS if h.endswith(".ts.net")):
+        print(f"  スマホなど tailnet から: https://{name}:{PORT}/  (要 `tailscale serve --bg --https={PORT} http://127.0.0.1:{PORT}`)")
     try:
         uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
     finally:
-        _stop()  # never leave pw-record running
-        if state.get("retake_proc") is not None:
-            pron.stop_recording(state["retake_proc"], Path(state["retake_file"]))
         _drop_retake_file()
 
 
