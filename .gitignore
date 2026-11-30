@@ -4,3 +4,4 @@ __pycache__/
 *.flac
 data/
 slides/
+.claude/

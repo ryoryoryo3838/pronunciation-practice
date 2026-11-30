@@ -114,6 +114,7 @@ async def api_state(request):
     return JSONResponse({
         "scripts": scripts,
         "reference_available": reference.available(),
+        "tts": {"engine": reference.engine(), "installed": reference.installed()},
         "analyzing": state["analyzing"],
         "message": state["message"],
         "staged": store.staged(),
@@ -303,7 +304,8 @@ def _view_line(ln: dict) -> dict:
             advice.append({"text": t, "kind": c["kind"], "start_ms": c.get("start_ms")})
     it, ref = ln["intonation"], ln.get("reference") or {}
     return {
-        "line": ln["line"], "text": ln["text"], "key": reference.key(ln["text"]), "s": ln["start_ms"], "e": ln["end_ms"],
+        "line": ln["line"], "text": ln["text"], "key": reference.key(ln["text"], _take_engine(ln)),
+        "s": ln["start_ms"], "e": ln["end_ms"],
         "total": ln["scores"].get("total"), "words": words, "advice": advice,
         "flat": any(c["kind"] == "flat_pitch" for c in coach),
         "pauses": ln["delivery"]["pauses"],
@@ -375,6 +377,19 @@ async def retake_audio(request):
     return _audio(path) if path and Path(path).exists() else _json_error("not found", 404)
 
 
+def _take_engine(ln: dict) -> str:
+    """The TTS a take was analysed with, so its model reading matches the pitch drawn for it."""
+    return (ln.get("reference") or {}).get("engine", "kokoro")  # takes from before engines existed: Kokoro
+
+
+async def api_tts(request):
+    try:
+        reference.set_engine(str((await request.json()).get("engine")))
+    except ValueError as e:
+        return _json_error(str(e))
+    return JSONResponse({"engine": reference.engine()})
+
+
 async def model_for_recording(request):
     """The model reading of line N of the script exactly as it was when this take was recorded."""
     row, line = _recording(request.path_params["rid"]), request.path_params["line"]
@@ -383,7 +398,11 @@ async def model_for_recording(request):
     lines = store.script_lines(row["script"])
     if not 1 <= line <= len(lines):
         return _json_error("not found", 404)
-    return _audio(await run_in_threadpool(reference.line_audio, lines[line - 1]))
+    result = json.loads(row["result"]) if row["result"] else {"lines": []}
+    eng = next((_take_engine(ln) for ln in result["lines"] if ln["line"] == line), reference.engine())
+    if eng not in reference.installed():
+        return _json_error("not installed", 404)
+    return _audio(await run_in_threadpool(reference.line_audio, lines[line - 1], eng))
 
 
 async def api_script_preview(request):
@@ -452,6 +471,7 @@ app = Starlette(routes=[
     Route("/audio/{rid}", _guarded(audio)),
     Route("/model/{slide}/{line:int}", _guarded(model_audio)),
     Route("/api/analysis/{rid}", _guarded(api_analysis)),
+    Route("/api/tts", _guarded(api_tts), methods=["POST"]),
     Route("/api/retake", _guarded(api_retake), methods=["POST"]),
     Route("/retake-audio", _guarded(retake_audio)),
     Route("/api/scripts/preview", _guarded(api_script_preview), methods=["POST"]),
@@ -476,6 +496,7 @@ h1{font-size:20px;font-weight:700;margin:0 0 4px;letter-spacing:.02em}
 .lead{color:var(--sub);margin:0 0 24px;font-size:13px}
 .card{background:var(--card);border-radius:18px;box-shadow:var(--shadow);padding:24px;margin-bottom:20px}
 .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+#tts{flex:0 1 auto;min-width:0;font-size:13px;padding:6px 8px}
 select{flex:1;min-width:200px;font:inherit;padding:10px 12px;border-radius:12px;border:1px solid var(--line);
 background:var(--card);color:var(--ink)}
 .pill{font-size:12px;color:var(--sub);background:var(--bg);border-radius:999px;padding:4px 10px;white-space:nowrap}
@@ -599,6 +620,7 @@ line.mid{stroke:var(--line);stroke-width:1}
   <div class="row" style="margin-bottom:6px">
     <h2 style="margin:0;flex:1">原稿</h2>
     <span class="hint" id="sc-status" style="min-height:0"></span>
+    <select id="tts" aria-label="お手本の声" hidden></select>
     <button class="ghost" id="model">▶ お手本</button>
     <button class="ghost" id="sc-edit">修正</button>
     <button class="ghost" id="sc-cancel" hidden>取消</button>
@@ -692,6 +714,10 @@ async function refresh(){
   }
   const fromGpt=S.staged && S.staged.slide_id===sel.value;
   $("staged").hidden=!fromGpt; $("staged").textContent="ChatGPT から受け取った原稿";
+  const tts=$("tts"), names={kokoro:"お手本: Kokoro（軽量）",qwen3:"お手本: Qwen3（抑揚が自然・GPU）"};
+  if(tts.dataset.k!==S.tts.installed.join()){tts.dataset.k=S.tts.installed.join();
+    tts.innerHTML=S.tts.installed.map(e=>`<option value="${e}">${names[e]||e}</option>`).join("")}
+  tts.hidden=S.tts.installed.length<2; if(document.activeElement!==tts) tts.value=S.tts.engine;
   const sc=S.scripts.find(s=>s.slide===sel.value), ref=$("ref");
   if(!S.reference_available){ref.textContent="お手本なし";ref.className="pill";$("model").disabled=true}
   else if(sc){const done=sc.reference_ready===sc.lines;
@@ -707,6 +733,8 @@ async function refresh(){
   if(busy!==lastBusy){if(lastBusy&&!busy) finished=lastBusy; lastBusy=busy; loadHistory()}
 }
 function prepare(){const v=$("script").value; if(v) post("/api/prepare",{slide:v}); loadScript(true)}
+$("tts").onchange=async()=>{const r=await post("/api/tts",{engine:$("tts").value}); if(r.error) alert(r.error);
+  stopPlay(); scSig=""; await refresh(); prepare()};
 $("script").onchange=prepare;
 $("rec").onclick=async()=>{
   if(REC?.kind==="take"){

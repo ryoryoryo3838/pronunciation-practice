@@ -22,7 +22,8 @@ uv run python gui.py        # http://127.0.0.1:8792/ が開く
 ## 使っているモデル
 
 - **[Pronunciada](https://github.com/moglearn/pronunciada)**（Apache-2.0）：原稿に対する発音評価。音素・語・文の受容確率、単語の強勢、ピッチ、ポーズ、自由な音素認識を出す。CPU だけで、オフラインで動く。音素認識に ZIPA（CC BY 4.0）を使う。
-- **[Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)**（Apache-2.0、[kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) で fp32 を使用）：原稿を 1 文ずつ読み上げるお手本の TTS。お手本も同じ Pronunciada で解析し、本人とピッチの形を比べる。任意（`--extra reference`）。
+- **[Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)**（Apache-2.0、[kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) で fp32 を使用）：原稿を 1 文ずつ読み上げるお手本の TTS（既定）。CPU で速い。お手本も同じ Pronunciada で解析し、本人とピッチの形を比べる。任意（`--extra reference`）。
+- **[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)**（Apache-2.0、1.7B CustomVoice、話者 Aiden）：お手本の TTS の選択肢。Yes/No 疑問文の上がり調子が Kokoro よりはっきり出る。GPU 推奨（VRAM 約 4 GB）。任意（`--extra qwen3`）。
 
 ## ドキュメント
 

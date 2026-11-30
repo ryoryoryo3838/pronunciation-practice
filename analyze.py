@@ -283,26 +283,27 @@ def analyze(audio_path: str, script: str) -> dict:
         "lines": segments,
         "reference_error": ref_error,
         "engine_versions": {"pronunciada": version("pronunciada"),
-                            **({"kokoro-onnx": version("kokoro-onnx"), "tts_voice": reference.VOICE}
-                               if reference.available() else {})},
+                            **({"tts": reference.label()} if reference.available() else {})},
     }
 
 
-def reference_line(text: str, line_no: int) -> dict:
+def reference_line(text: str, line_no: int, engine: str | None = None) -> dict:
     """The model reading of one line, scored like the user's; cached as JSON next to its WAV."""
-    cache = store.DATA / "reference" / f"{reference.key(text)}.json"
+    engine = engine or reference.engine()
+    cache = store.DATA / "reference" / f"{reference.key(text, engine)}.json"
     if cache.exists():
         out = json.loads(cache.read_text(encoding="utf-8"))
         if out["words"] and "start_ms" in out["words"][0]:  # older caches lack word times; rebuild those
             return {**out, "line": line_no}
-    s = _score_line(load_audio(str(reference.line_audio(text))), text, 0.0, line_no)
+    s = _score_line(load_audio(str(reference.line_audio(text, engine))), text, 0.0, line_no)
     it = s["intonation"]
     ph = reference.phonemes(text)
     # espeak-ng writes one token per word; only trust the pairing when the counts agree.
-    tts_words = [t.strip(".,;:!?\"'()") for t in ph.split()]
+    tts_words = [t.strip(".,;:!?\"'()") for t in ph.split()] if ph else []
     tts_words = tts_words if len(tts_words) == len(s["words"]) else [None] * len(s["words"])
     out = {
-        "voice": reference.VOICE,
+        "engine": engine,
+        "voice": reference.label(engine),
         "phonemes": ph,
         "prob": s["prob"],
         "final_contour": it["final_contour"],
@@ -321,9 +322,10 @@ def reference_line(text: str, line_no: int) -> dict:
 
 
 def _attach_references(segments: list[dict]) -> str | None:
+    engine = reference.engine()  # one voice for the whole take, even if the setting changes meanwhile
     try:
         for seg in segments:
-            ref = reference_line(seg["text"], seg["line"])
+            ref = reference_line(seg["text"], seg["line"], engine)
             seg["reference"] = ref
             for w, rw in zip(seg["words"], ref["words"], strict=True):
                 w["reference"] = {k: rw.get(k) for k in ("tts_ipa", "start_ms", "end_ms", "prob", "heard_ipa",

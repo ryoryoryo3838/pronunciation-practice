@@ -19,3 +19,6 @@ dependencies = [
 reference = [
     "kokoro-onnx>=0.6.1",
 ]
+qwen3 = [
+    "qwen-tts>=0.1.1",
+]

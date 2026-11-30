@@ -39,6 +39,19 @@ uv run python gui.py
 
 `uv sync --extra reference` を入れると、原稿の 1 文ずつをローカルの TTS（Kokoro-82M）が読み上げ、同じ方法で解析しておく。2 回目以降はキャッシュを使う。声は環境変数 `PRON_TTS_VOICE`（既定 `af_heart`、アメリカ英語）で変えられる。
 
+`uv sync --extra reference --extra qwen3` で **Qwen3-TTS** も入れると、原稿カードの選択欄で「お手本: Qwen3」に切り替えられる（設定は `data/settings.json`）。
+
+| | Kokoro（既定） | Qwen3-TTS 1.7B |
+|---|---|---|
+| 速さ | CPU で 1 文 1 秒未満 | RTX 4060 で音声の長さの約 0.9 倍。初回はモデル（約 4 GB）の取得と読み込みに数分 |
+| Yes/No 疑問文の文末 | ほとんど上がらない | はっきり上がる（Is it ready? で +11 半音） |
+| 必要なもの | CPU | GPU 推奨（VRAM 約 4 GB）。CPU でも動くが遅い |
+
+- 切り替えると、その声のお手本を作り直す（声ごとに別にキャッシュする）。
+- 録音の分析画面のお手本は、その録音を解析したときの声を使う。
+- Qwen3 を選んでいるあいだは、MCP サーバーは裏でお手本を作らない（GPU のメモリが足りなくなるため）。アプリで原稿を選ぶと作られる。
+- モデルと話者は環境変数 `PRON_QWEN3_MODEL`（既定 `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`。軽い `…-0.6B-CustomVoice` も可）と `PRON_QWEN3_SPEAKER`（既定 `Aiden`。英語の話者は `Aiden`、`Ryan`）で変えられる。
+
 ## 分析画面
 
 履歴の「分析」、または録り終えた直後の「分析を見る」から開く。

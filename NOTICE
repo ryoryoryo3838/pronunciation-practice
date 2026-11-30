@@ -24,4 +24,8 @@ Third-party software and models used but not distributed here
       downloaded at first use from the kokoro-onnx model-files-v1.1 release and checked by SHA-256
     phonemizer (GPL-3.0-or-later) and espeak-ng via espeakng-loader (GPL-3.0), pulled in by kokoro-onnx.
       The core of this project neither imports nor needs them.
+  Optional extra "qwen3" (uv sync --extra qwen3), used only for the model reading:
+    qwen-tts and the Qwen3-TTS model weights (Apache-2.0), https://github.com/QwenLM/Qwen3-TTS ,
+      weights downloaded from Hugging Face at first use; pulls in PyTorch (BSD-3-Clause),
+      Transformers (Apache-2.0) and their dependencies.
   tunnel-client (OpenAI) is not bundled; it is obtained from https://github.com/openai/tunnel-client .
