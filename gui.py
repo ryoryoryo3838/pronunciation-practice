@@ -731,6 +731,7 @@ display:grid;place-items:center;min-height:180px;user-select:none;-webkit-user-s
 .pm-nav{position:absolute;top:50%;transform:translateY(-50%);font-size:22px;width:36px;height:56px;border-radius:10px;
 border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--ink);cursor:pointer;opacity:.7}
 .pm-nav:hover{opacity:1}.pm-nav.prev{left:6px}.pm-nav.next{right:6px}
+#pm-text span.now{background:color-mix(in srgb,#2f6fde 18%,transparent);border-radius:6px}
 .pm-script{margin:0}.pm-script .sc{padding:6px 0 0}.pm-script .sc.none{color:var(--sub);font-size:16px}
 .pm-map{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 16px;margin-top:8px}
 .pm-map label{display:flex;gap:8px;align-items:center;font-size:13px}.pm-map label span{min-width:2.2em;color:var(--sub);text-align:right}
@@ -823,6 +824,7 @@ background:color-mix(in srgb,var(--warn) 18%,var(--card));box-shadow:var(--shado
   </section>
   <section class="card pm-bar">
     <button class="rec small" id="pm-rec" aria-label="通し練習を開始"><span class="dot"></span></button>
+    <button class="ghost" id="pm-listen" title="お手本を流し、読み終わったら次の頁へ進みます">▶ お手本で通し</button>
     <div class="pm-t"><b id="pm-total">0:00</b><span>全体</span></div>
     <div class="pm-t" id="pm-part-box"><b id="pm-part">0:00</b><span id="pm-target">このパート</span></div>
     <span class="hint" id="pm-hint" aria-live="polite"></span>
@@ -951,7 +953,7 @@ $("rec").onclick=async()=>{
 // One player for everything; a new press stops whatever is playing.
 const P=$("player"); let tok=0;
 const relabel=(b,text)=>{if(!b.classList.contains("wd")) b.textContent=text};  // word cells hold SVG + IPA: keep them
-function stopPlay(){tok++; P.pause();
+function stopPlay(){tok++; listenTok++; P.pause();
   document.querySelectorAll("[data-playing]").forEach(b=>{relabel(b,b.dataset.label); delete b.dataset.playing}); playing=null}
 function clip(src,a,b){return new Promise(res=>{
   P.onended=P.onpause=()=>res(); P.onerror=()=>res();
@@ -1191,6 +1193,7 @@ setInterval(()=>loadScript(false),2000);  // picks up readiness and edits made e
 // ---- presentation mode: slide PDF + the current page's script; a page turn closes the part's take and starts the next
 let pdfjsLib=null;
 const PM={decks:[],deck:null,pdf:null,n:0,page:1,slide:undefined,run:null,last:null,q:Promise.resolve(),targets:{}};
+let listenTok=0, listenRun=0, listening=false, autoTurn=false;  // お手本で通し: bumping listenTok stops it
 const MIN_PART=2;  // seconds; shorter parts (flipping past a page) are not sent for analysis
 const pmNames=()=>S?S.scripts.map(s=>s.slide):[];
 function autoSlide(n){const p=String(n).padStart(2,"0")+"-"; return pmNames().find(s=>s.startsWith(p))||null}
@@ -1260,6 +1263,7 @@ async function pmRender(){
 }
 let pmResize=null; addEventListener("resize",()=>{clearTimeout(pmResize); pmResize=setTimeout(()=>{if(!$("present").hidden) pmRender()},200)});
 function pmGo(n,redraw){
+  if(listening&&!autoTurn) stopPlay();  // a manual page turn ends the read-through
   n=Math.max(1,Math.min(PM.n||1,n)); if(n===PM.page&&!redraw&&pageSlide(n)===PM.slide) return;
   if(n!==PM.page||redraw){PM.page=n; pmRender()}
   $("pm-page").textContent=PM.n?`${n} / ${PM.n} 頁`:"";
@@ -1271,10 +1275,32 @@ async function pmShowScript(){
   const slide=PM.slide, t=$("pm-text"); $("pm-name").textContent=slide||"原稿なし";
   if(!slide){t.classList.add("none"); t.textContent="この頁には原稿がありません"+(PM.run?"（録音は一時停止）":""); return}
   const d=await (await fetch(`/api/scripts/${encodeURIComponent(slide)}`)).json(); if(d.error||slide!==PM.slide) return;
-  t.classList.remove("none"); t.textContent=d.lines.map(l=>l.text).join("\n");
+  t.classList.remove("none"); t.innerHTML=d.lines.map((l,i)=>`<span data-i="${i}">${esc(l.text)}</span>`).join("\n");
   const m=d.text.match(/^\s*#.*(?:約|about)\s*(\d+)\s*[:：]\s*(\d{2})/mi);  // "# 1. Cover（約0:36）" or "(about 0:35)"
   PM.targets[slide]=m?+m[1]*60+ +m[2]:null;
 }
+// お手本で通し: play every sentence's model reading, then turn to the next page and go on, until the last page.
+async function pmListen(){
+  if(listening) return stopPlay();
+  if(PM.run) return;
+  stopPlay(); const t=++listenTok, mark=i=>$("pm-text").querySelectorAll("span").forEach(x=>x.classList.toggle("now",+x.dataset.i===i));
+  listening=true; listenRun=t; $("pm-listen").textContent="■ 止める";
+  try{while(t===listenTok){
+    const slide=PM.slide;
+    if(slide){
+      const d=await (await fetch(`/api/scripts/${encodeURIComponent(slide)}`)).json();
+      for(let i=0;i<(d.lines||[]).length&&t===listenTok&&slide===PM.slide;i++){
+        mark(i); await clip(`/model/${encodeURIComponent(slide)}/${i+1}?v=${d.lines[i].key}`,0,null);
+        await new Promise(r=>setTimeout(r,350));
+      }
+      mark(-1);
+    } else await new Promise(r=>setTimeout(r,2000));  // a page without a script: show it briefly
+    if(t!==listenTok||PM.page>=PM.n) break;
+    autoTurn=true; pmGo(PM.page+1); autoTurn=false;
+    await new Promise(r=>setTimeout(r,600));
+  }}finally{if(listenRun===t){listening=false; $("pm-listen").textContent="▶ お手本で通し"}}
+}
+$("pm-listen").onclick=pmListen;
 // The take of the part just left is stopped and uploaded; the next part (if it has a script) starts recording at once.
 function pmClose(run){
   const seg=run.segs.at(-1); if(!seg) return; seg.t1=Date.now();
@@ -1309,7 +1335,7 @@ $("pm-rec").onclick=()=>{
 function pmUI(){
   const on=!!PM.run, r=$("pm-rec");
   r.classList.toggle("on",on); r.setAttribute("aria-label",on?"通し練習を終了":"通し練習を開始");
-  $("pm-deck").disabled=on; $("pm-add").disabled=on; $("pm-back").disabled=on;
+  $("pm-deck").disabled=on; $("pm-add").disabled=on; $("pm-back").disabled=on; $("pm-listen").disabled=on;
   if(on) $("pm-sum").hidden=true;
 }
 const pmFmt=s=>s==null?"":fmt(s);
