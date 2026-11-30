@@ -322,6 +322,33 @@ def _view_line(ln: dict) -> dict:
     }
 
 
+async def api_model(request):
+    """The model reading of every sentence of a script, shaped like an analysis line (pitch, IPA, word times).
+    Reads only what is cached; sentences still being generated come back with ready = false."""
+    slide = request.path_params["slide"]
+    if slide not in store.scripts():
+        return _json_error("not found", 404)
+    lines = []
+    for i, text in enumerate(_lines(slide), 1):
+        path = store.DATA / "reference" / f"{reference.key(text)}.json"
+        if not path.exists():
+            lines.append({"line": i, "text": text, "key": reference.key(text), "ready": False})
+            continue
+        ref = json.loads(path.read_text(encoding="utf-8"))
+        words = [{
+            "w": w["word"], "s": w["start_ms"], "e": w["end_ms"], "prob": 1, "omitted": False, "withheld": False,
+            "oov": any(x.startswith("not in dictionary") for x in w.get("warnings", [])),
+            # dictionary IPA above, what the TTS itself was told to say below
+            "exp": [[w["expected_ipa"] or "", False]], "heard": [[w.get("tts_ipa") or w["heard_ipa"] or "", False]],
+            "tts": w.get("tts_ipa"), "stress": None, "contour": w.get("contour_rel") or [], "ref_contour": [],
+        } for w in ref["words"]]
+        lines.append({"line": i, "text": text, "key": reference.key(text), "ready": True, "words": words,
+                      "pauses": ref.get("pauses", []), "bad_pauses": [], "flat": False, "advice": [],
+                      "final": [ref.get("final_contour"), ref.get("final_movement_st")],
+                      "s": words[0]["s"] if words else 0, "e": words[-1]["e"] if words else 0})
+    return JSONResponse({"slide": slide, "voice": reference.label(), "lines": lines})
+
+
 async def api_analysis(request):
     """Everything the analysis view draws for one take: per line, per word, model reading alongside."""
     row = _recording(request.path_params["rid"])
@@ -579,6 +606,7 @@ app = Starlette(routes=[
     Route("/audio/{rid}", _guarded(audio)),
     Route("/model/{slide}/{line:int}", _guarded(model_audio)),
     Route("/api/analysis/{rid}", _guarded(api_analysis)),
+    Route("/api/model/{slide}", _guarded(api_model)),
     Route("/api/tts", _guarded(api_tts), methods=["POST"]),
     Route("/api/retake", _guarded(api_retake), methods=["POST"]),
     Route("/retake-audio", _guarded(retake_audio)),
@@ -731,6 +759,8 @@ display:grid;place-items:center;min-height:180px;user-select:none;-webkit-user-s
 .pm-nav{position:absolute;top:50%;transform:translateY(-50%);font-size:22px;width:36px;height:56px;border-radius:10px;
 border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--ink);cursor:pointer;opacity:.7}
 .pm-nav:hover{opacity:1}.pm-nav.prev{left:6px}.pm-nav.next{right:6px}
+.mv-bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.mv-line.now{box-shadow:0 0 0 3px color-mix(in srgb,#2f6fde 45%,transparent),var(--shadow)}
 #pm-text span.now{background:color-mix(in srgb,#2f6fde 18%,transparent);border-radius:6px}
 .pm-script{margin:0}.pm-script .sc{padding:6px 0 0}.pm-script .sc.none{color:var(--sub);font-size:16px}
 .pm-map{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 16px;margin-top:8px}
@@ -753,6 +783,7 @@ background:color-mix(in srgb,var(--warn) 18%,var(--card));box-shadow:var(--shado
     <select id="script" aria-label="原稿"></select>
     <button class="ghost net" id="add">＋ 原稿</button>
     <button class="ghost" id="pm-open">発表モード</button>
+    <button class="ghost" id="mv-open">お手本を聴く</button>
     <span class="pill gpt" id="staged" hidden></span>
     <span class="pill" id="ref"></span>
     <span class="pill" id="queue" hidden></span>
@@ -807,6 +838,22 @@ background:color-mix(in srgb,var(--warn) 18%,var(--card));box-shadow:var(--shado
   <i style="color:var(--ink)">黒</i>正しい発音（辞書） <i>灰</i>聞こえた発音 <i style="color:var(--red2)">赤</i>ずれた音・強勢・抜け
   <i style="color:#2f6fde">━</i>自分のピッチ <i>┅</i>お手本のピッチ（どちらも各自の行内中央値からの半音） ‖ ポーズ（秒）</p>
   <div id="an-lines"></div>
+</div>
+
+<div id="mview" hidden>
+  <div class="top">
+    <button class="ghost" id="mv-back">← 戻る</button>
+    <h1 style="flex:1;white-space:nowrap">お手本</h1>
+    <select id="mv-script" aria-label="原稿" style="flex:1 1 160px;max-width:280px;min-width:0"></select>
+  </div>
+  <section class="card mv-bar">
+    <button class="ghost" id="mv-all">▶ 通しで聴く</button>
+    <label class="chk"><input type="checkbox" id="mv-next"> 次の原稿へも続ける</label>
+    <span class="hint" id="mv-voice" style="min-height:0"></span>
+  </section>
+  <p class="legend">文の ▶ でその文を、語をクリックでその語を再生します。<i style="color:var(--ink)">黒</i>辞書の発音
+  <i>灰</i>お手本（TTS）の読み <i style="color:#2f6fde">━</i>お手本のピッチ（行内中央値からの半音） ‖ ポーズ（秒）</p>
+  <div id="mv-lines"></div>
 </div>
 
 <div id="present" hidden>
@@ -1279,6 +1326,48 @@ async function pmShowScript(){
   const m=d.text.match(/^\s*#.*(?:約|about)\s*(\d+)\s*[:：]\s*(\d{2})/mi);  // "# 1. Cover（約0:36）" or "(about 0:35)"
   PM.targets[slide]=m?+m[1]*60+ +m[2]:null;
 }
+// ---- お手本ページ: each sentence's model reading with its pitch and IPA; play a word, a sentence, or all of them
+let MV=null;
+async function mvLoad(slide){
+  const d=await (await fetch(`/api/model/${encodeURIComponent(slide)}`)).json(); if(d.error) return alert(d.error);
+  MV=d; $("mv-script").value=slide; $("mv-voice").textContent=`声: ${d.voice}`;
+  $("mv-lines").innerHTML=d.lines.map(l=>`<section class="card mv-line" data-line="${l.line}">
+    <div class="ln-head"><span class="n">${l.line}</span><span class="txt">${esc(l.text)}</span>
+    ${l.ready?`<button class="chip mv-one" data-line="${l.line}">▶ この文</button>`:""}</div>
+    ${l.ready?`<div class="ln-meta"><span>文末 ${fin(l.final)}</span></div><div class="words">${wordsHTML(l,"model")}</div>`
+      :'<div class="hint">お手本を作成中です（あとで開き直してください）</div>'}</section>`).join("");
+}
+const mvURL=l=>`/model/${encodeURIComponent(MV.slide)}/${l.line}?v=${l.key}`;
+$("mv-open").onclick=async()=>{
+  if(REC||scEditMode||!$("script").value) return; stopPlay();
+  $("mv-script").innerHTML=S.scripts.map(s=>`<option value="${esc(s.slide)}">${esc(s.slide)}（${s.lines} 文）</option>`).join("");
+  await mvLoad($("script").value); $("home").hidden=true; $("mview").hidden=false; window.scrollTo(0,0);
+};
+$("mv-back").onclick=()=>{stopPlay(); $("mview").hidden=true; $("home").hidden=false};
+$("mv-script").onchange=()=>{stopPlay(); mvLoad($("mv-script").value)};
+$("mv-lines").onclick=e=>{
+  const b=e.target.closest("button"); if(!b||!MV) return; const l=MV.lines.find(x=>x.line==b.dataset.line); if(!l) return;
+  if(b.classList.contains("mv-one")) return playSeq(b,[[mvURL(l),0,null]]);
+  if(b.classList.contains("wd")){const w=l.words[b.dataset.k]; playSeq(b,[[mvURL(l),Math.max(0,w.s/1000-0.05),w.e/1000+0.08]])}
+};
+$("mv-all").onclick=async()=>{
+  if(listening) return stopPlay();
+  stopPlay(); const t=++listenTok; listening=true; listenRun=t; $("mv-all").textContent="■ 止める";
+  try{while(t===listenTok){
+    for(const l of MV.lines){
+      if(t!==listenTok) break; if(!l.ready) continue;
+      const card=$("mv-lines").querySelector(`.mv-line[data-line="${l.line}"]`);
+      card?.classList.add("now"); card?.scrollIntoView({block:"center",behavior:"smooth"});
+      await clip(mvURL(l),0,null); card?.classList.remove("now");
+      await new Promise(r=>setTimeout(r,350));
+    }
+    if(t!==listenTok||!$("mv-next").checked) break;
+    const names=S.scripts.map(s=>s.slide), i=names.indexOf(MV.slide);
+    if(i<0||i+1>=names.length) break;
+    await mvLoad(names[i+1]); window.scrollTo(0,0);  // go on with the next script
+  }}finally{if(listenRun===t){listening=false; $("mv-all").textContent="▶ 通しで聴く"}}
+};
+
 // お手本で通し: play every sentence's model reading, then turn to the next page and go on, until the last page.
 async function pmListen(){
   if(listening) return stopPlay();
@@ -1436,7 +1525,7 @@ $("off-save").onclick=async()=>{
   const decks=await (await fetch("/api/decks")).json(), deck=PM.deck?.name||decks[0]?.name;
   const wait=all.reduce((n,s)=>n+s.lines.filter(l=>!l.ready).length,0);
   const urls=["/","/api/state","/api/history","/api/decks","/pdfjs/pdf.min.mjs","/pdfjs/pdf.worker.min.mjs",
-    ...all.map(s=>`/api/scripts/${encodeURIComponent(s.slide)}`),
+    ...all.map(s=>`/api/scripts/${encodeURIComponent(s.slide)}`), ...all.map(s=>`/api/model/${encodeURIComponent(s.slide)}`),
     ...all.flatMap(s=>s.lines.flatMap((l,i)=>l.ready&&S.reference_available?[`/model/${encodeURIComponent(s.slide)}/${i+1}?v=${l.key}`]:[])),
     ...(deck?[`/deck/${encodeURIComponent(deck)}`]:[])];
   const bad=await keep(urls);
