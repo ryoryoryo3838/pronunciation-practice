@@ -10,6 +10,14 @@ Material in this repository under other licenses
     https://www.isca-archive.org/interspeech_2021/zhang21x_interspeech.html
     Corpus: https://openslr.org/101/ . See tests/fixtures/ATTRIBUTION.md.
 
+Third-party software included here
+  vendor/pdfjs/pdf.min.mjs, pdf.worker.min.mjs
+    PDF.js (pdfjs-dist 6.5.438, legacy build), Copyright Mozilla Foundation, Apache-2.0
+    (vendor/pdfjs/LICENSE), https://github.com/mozilla/pdf.js . Taken unmodified from
+    https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-6.5.438.tgz (integrity
+    sha512-vg8Pw1x+AFKy4AMDvhuWl5cOYV8d698UoEANoFFhc79hqXDnZQqnOXoxw3HG907WHOg1JYOvLhP756boddFxpA==);
+    SHA-256 of the copied files in vendor/pdfjs/SHA256SUMS. Used by the GUI's presentation mode.
+
 Third-party software and models used but not distributed here
   Pronunciada (Apache-2.0), https://github.com/moglearn/pronunciada
     Downloads the acoustic model anyspeech/zipa-small-crctc-500k (CC BY 4.0) at first use.
