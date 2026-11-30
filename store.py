@@ -1,5 +1,6 @@
 """SQLite store shared by the recorder (writer) and the MCP server (read-only)."""
 
+import html
 import json
 import os
 import re
@@ -118,7 +119,7 @@ def delete(con: sqlite3.Connection, rid: str) -> bool:
 
 # Abbreviations that end with "." but do not end a sentence.
 _ABBR = re.compile(r"\b(?:e\.g|i\.e|et al|etc|vs|cf|approx|Dr|Mr|Ms|Mrs|Prof|Fig|Figs|Eq|Sec|No|Vol|pp)\.$", re.I)
-_MD = [(re.compile(r"\\\[[^\]]*\\\]|\[(?:pause|PAUSE)[^\]]*\]"), ""),  # stage directions like \[pause\]
+_MD = [(re.compile(r"\\?\[[^\]]*\](?!\()"), ""),  # stage directions: [pause], \[Point to the left.\] (not links)
        (re.compile(r"!\[[^\]]*\]\([^)]*\)"), ""), (re.compile(r"\[([^\]]+)\]\([^)]*\)"), r"\1"),
        (re.compile(r"[*_`]{1,3}"), ""), (re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+"), ""),
        (re.compile(r"〔[^\x00-\x7F〕]*[:：]\s*"), ""), (re.compile(r"[〔〕]"), "")]  # 〔省略可: …〕 style notes
@@ -133,6 +134,7 @@ def split_sentences(text: str) -> list[str]:
             line = raw.strip()
             if not line or line.startswith(("#", ">", "|", "<!--")):
                 continue
+            line = html.unescape(line)  # Markdown exports write some brackets as &#91;
             for pat, rep in _MD:
                 line = pat.sub(rep, line)
             lines.append(line.strip())

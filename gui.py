@@ -1193,7 +1193,7 @@ async function pmShowScript(){
   if(!slide){t.classList.add("none"); t.textContent="この頁には原稿がありません"+(PM.run?"（録音は一時停止）":""); return}
   const d=await (await fetch(`/api/scripts/${encodeURIComponent(slide)}`)).json(); if(d.error||slide!==PM.slide) return;
   t.classList.remove("none"); t.textContent=d.lines.map(l=>l.text).join("\n");
-  const m=d.text.match(/^\s*#.*約\s*(\d+)\s*[:：]\s*(\d{2})/m);  // heading note like "# 1. Cover（約0:36）"
+  const m=d.text.match(/^\s*#.*(?:約|about)\s*(\d+)\s*[:：]\s*(\d{2})/mi);  // "# 1. Cover（約0:36）" or "(about 0:35)"
   PM.targets[slide]=m?+m[1]*60+ +m[2]:null;
 }
 // The take of the part just left is stopped and uploaded; the next part (if it has a script) starts recording at once.

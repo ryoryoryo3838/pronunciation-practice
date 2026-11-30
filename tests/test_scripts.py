@@ -13,6 +13,9 @@ assert store.split_sentences("The results, e.g. in Table 2, look clear. Others (
 assert store.split_sentences("導入で要旨を伝える。Then English. 日本語の注記（LLM）です。") == ["Then English."]
 assert store.split_sentences("知らないことは「We have not tested that in this study」と答えます。") == []
 assert store.split_sentences("〔省略可: This part is optional.〕") == ["This part is optional."]
+# stage directions in any bracket form are not read aloud; links keep their text
+assert store.split_sentences("Same prompt. \\[Point to the left.\\] Key features.\n\n&#91;Point to Runs.\\] Each call. See [the repo](https://x.org).") == [
+    "Same prompt.", "Key features.", "Each call.", "See the repo."]
 assert store.split_sentences("It works. 〔省略可: It is optional.〕") == ["It works.", "It is optional."]
 
 doc = "# Talk\n\n## 1. Cover（約0:36）\nThank you, chair. Let me begin.\n\n## メモ\n日本語だけ。\n\n## 2. Outline\nHere is the plan.\n"

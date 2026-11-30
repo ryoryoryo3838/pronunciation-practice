@@ -128,8 +128,10 @@ def cmd_script_add(a):
         while sid in used:  # two headings may slug alike
             sid, k = f"{base}-{k}", k + 1
         used.add(sid)
+        # the heading stays as a note, as in the GUI: presentation mode reads its target time (約0:36 / about 0:36)
+        notes = [f"# {' '.join(p['title'].split())}"] if p["title"] else []
         try:
-            rev = store.save_script(sid, "\n".join(p["lines"]) + "\n")
+            rev = store.save_script(sid, "\n".join(notes + p["lines"]) + "\n")
         except ValueError as e:
             _fail(f"{sid}: {e}")
         saved.append({"slide_id": sid, "title": p["title"], "lines": len(p["lines"]), "revision": rev})

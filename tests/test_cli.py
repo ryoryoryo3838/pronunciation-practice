@@ -28,6 +28,8 @@ talk.write_text("# Talk\n\n## 1. Cover（約0:36）\nThank you, chair. Let me be
                 "## 2. Outline\nHere is the plan.\n\n## 2. Outline\nAnd again.\n", encoding="utf-8")
 saved = pron("script", "add", "--by-headings", str(talk), "--json")["saved"]
 assert [(s["slide_id"], s["lines"]) for s in saved] == [("01-cover", 2), ("02-outline", 1), ("02-outline-2", 1)]
+# the heading is kept as a note, as the GUI does, so presentation mode can read its target time
+assert (Path(os.environ["PRON_SLIDES_DIR"]) / "01-cover.txt").read_text().startswith("# 1. Cover（約0:36）\n")
 assert pron("script", "add", "one", str(talk), "--json")["saved"][0]["lines"] == 4  # a file, not split by headings
 
 listed = {s["slide_id"]: s for s in pron("script", "list", "--json")}
