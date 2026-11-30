@@ -786,7 +786,7 @@ background:color-mix(in srgb,var(--warn) 18%,var(--card));box-shadow:var(--shado
 
 <section class="card" id="off-card" hidden>
   <h2>オフライン</h2>
-  <p class="lead" style="margin:0 0 10px">一度開いたものは電波がなくても見られます。「オフライン用に保存」は、選んでいる原稿のお手本・全原稿の本文・スライドの PDF をまとめて端末に保存します。録音と分析は履歴の ⤓ で 1 件ずつ保存します。</p>
+  <p class="lead" style="margin:0 0 10px">一度開いたものは電波がなくても見られます。「オフライン用に保存」は、全原稿の本文とお手本・スライドの PDF をまとめて端末に保存します（原稿やページを切り替えても再生できます）。録音と分析は履歴の ⤓ で 1 件ずつ保存します。</p>
   <div class="row"><button class="ghost net" id="off-save">オフライン用に保存</button><button class="ghost net" id="off-clear">保存を消す</button><span class="pill" id="off-size"></span></div>
   <div class="hint" id="off-status" style="text-align:left"></div>
 </section>
@@ -1403,13 +1403,15 @@ async function keep(urls){const c=await caches.open(CACHE);
 async function offSize(){const e=await navigator.storage?.estimate?.().catch(()=>null);
   if(e) $("off-size").textContent=`端末に保存 約 ${(e.usage/1048576).toFixed(1)} MB`}
 $("off-save").onclick=async()=>{
-  const slide=$("script").value, st=$("off-status"); st.textContent="保存中…";
-  const sc=slide?await (await fetch(`/api/scripts/${encodeURIComponent(slide)}`)).json():{};
+  const st=$("off-status"); st.textContent="保存中…";
+  // every script's model readings, so switching scripts or turning pages offline still plays them
+  const all=await Promise.all(S.scripts.map(async s=>
+    ({slide:s.slide, lines:(await (await fetch(`/api/scripts/${encodeURIComponent(s.slide)}`)).json()).lines||[]})));
   const decks=await (await fetch("/api/decks")).json(), deck=PM.deck?.name||decks[0]?.name;
-  const lines=sc.lines||[], wait=lines.filter(l=>!l.ready).length;
+  const wait=all.reduce((n,s)=>n+s.lines.filter(l=>!l.ready).length,0);
   const urls=["/","/api/state","/api/history","/api/decks","/pdfjs/pdf.min.mjs","/pdfjs/pdf.worker.min.mjs",
-    ...S.scripts.map(s=>`/api/scripts/${encodeURIComponent(s.slide)}`),
-    ...lines.flatMap((l,i)=>l.ready&&S.reference_available?[`/model/${encodeURIComponent(slide)}/${i+1}?v=${l.key}`]:[]),
+    ...all.map(s=>`/api/scripts/${encodeURIComponent(s.slide)}`),
+    ...all.flatMap(s=>s.lines.flatMap((l,i)=>l.ready&&S.reference_available?[`/model/${encodeURIComponent(s.slide)}/${i+1}?v=${l.key}`]:[])),
     ...(deck?[`/deck/${encodeURIComponent(deck)}`]:[])];
   const bad=await keep(urls);
   st.textContent=`保存しました（${urls.length-bad}/${urls.length} 件${deck?`・スライド ${deck}`:""}）`
