@@ -63,6 +63,19 @@ uv run python pron.py analyze --id cover-003              # 解析だけやり�
 uv run python pron.py list
 ```
 
+原稿とお手本の操作（人にも、Claude Code や Codex などシェルを使うエージェントにも）。GUI の貼り付けと同じ規則で 1 行 1 文に分けて `slides/` に保存し、前の版は `slides/.history` に残す。
+
+```sh
+cat talk.md | uv run python pron.py script add 03-method -   # 標準入力かファイル。Markdown 可
+uv run python pron.py script add --by-headings talk.md      # 見出しごとに 1 原稿（01-cover, 02-outline, 同名は -2）
+uv run python pron.py script list --json                    # [{"slide_id", "lines", "reference_ready"}]
+uv run python pron.py script show 03-method --json          # {"slide_id", "lines": [{"line", "text", "ready"}]}
+uv run python pron.py reference 03-method --wait --json     # お手本を生成（変わった文だけ）。--wait なしは裏で生成
+uv run python pron.py stage 03-method --json                # GUI でこの原稿を選ぶ（MCP の prepare_practice と同じ）
+```
+
+`--json` を付けると標準出力は JSON だけになる。失敗は常に `{"error": "..."}` を標準出力に出し、終了コードは 1（入力が不正）、2（その原稿がない）、3（`uv sync --extra reference` していない）、4（お手本の生成に失敗）。
+
 ## 保存先と安全性
 
 - 結果は `data/pron.db`（SQLite）、音声は `data/audio/`。保存先は `PRON_DATA_DIR`、原稿の置き場は `PRON_SLIDES_DIR` で変えられる。
