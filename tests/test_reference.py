@@ -24,4 +24,25 @@ except ValueError:
 for name in ok:
     reference.set_engine(name)
     assert reference.engine() == name and reference.key(text) == reference.key(text, name)
+# The shared Qwen3 worker's protocol, with a stand-in synthesiser instead of the GPU model.
+import threading  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+import tts_server  # noqa: E402
+
+reference._synth_local = lambda name, t: (np.zeros(2400, dtype=np.float32), 24000)
+srv = tts_server.HTTPServer(("127.0.0.1", 0), tts_server.Handler)
+reference.TTS_PORT = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+x, sr = reference._via_worker("Is it ready?")
+assert sr == 24000 and len(x) == 2400
+try:  # a cross-site form post (not JSON) is refused
+    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{reference.TTS_PORT}/", data=b"text=hi"))
+    raise AssertionError("non-JSON request accepted")
+except urllib.error.HTTPError as e:
+    assert e.code == 415
+srv.shutdown()
 print("ok")

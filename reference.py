@@ -7,9 +7,14 @@
 """
 
 import hashlib
+import io
 import json
 import os
+import subprocess
+import sys
 import threading
+import time
+import urllib.error
 import urllib.request
 from importlib.util import find_spec
 from pathlib import Path
@@ -22,6 +27,7 @@ VOICE = os.environ.get("PRON_TTS_VOICE", "af_heart")  # Kokoro voice
 QWEN3_MODEL = os.environ.get("PRON_QWEN3_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice")
 QWEN3_SPEAKER = os.environ.get("PRON_QWEN3_SPEAKER", "Aiden")  # American English male
 ENGINES = {"kokoro": "kokoro_onnx", "qwen3": "qwen_tts"}  # engine -> package that must be installed
+TTS_PORT = int(os.environ.get("PRON_TTS_PORT", "8796"))  # the shared Qwen3 worker (tts_server.py)
 MODEL_DIR = Path(os.environ.get("PRON_TTS_DIR", "~/.cache/pronunciation-practice/kokoro")).expanduser()
 # Full-precision model: the int8 export drifts from fp32 (spectral correlation 0.916 per its release notes).
 FILES = {"kokoro-v1.0.onnx": "beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a",
@@ -87,6 +93,43 @@ def _model(name: str) -> Path:
 
 
 def _synth(name: str, text: str):
+    # Qwen3 lives in one shared worker process, so the GUI, the CLI and the MCP server never each load it
+    return _via_worker(text) if name == "qwen3" else _synth_local(name, text)
+
+
+def _via_worker(text: str):
+    req = urllib.request.Request(f"http://127.0.0.1:{TTS_PORT}/", data=json.dumps({"text": text}).encode(),
+                                 headers={"content-type": "application/json"})
+
+    def call():
+        try:
+            with urllib.request.urlopen(req, timeout=1800) as r:  # the first call also loads (or downloads) the model
+                return r.read()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(json.loads(e.read() or b"{}").get("error", f"TTS worker: HTTP {e.code}")) from e
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ConnectionRefusedError):
+                return None
+            raise
+
+    data = call()
+    if data is None:
+        log = MODEL_DIR.parent / "tts-worker.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "ab") as f:
+            subprocess.Popen([sys.executable, str(Path(__file__).with_name("tts_server.py"))], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=f)
+        for _ in range(120):  # the worker binds its port within seconds; another caller may have started it too
+            time.sleep(0.5)
+            if (data := call()) is not None:
+                break
+        else:
+            raise RuntimeError(f"TTS worker did not start; see {log}")
+    x, sr = sf.read(io.BytesIO(data), dtype="float32")
+    return x, sr
+
+
+def _synth_local(name: str, text: str):
     if name == "kokoro":
         if "kokoro" not in _models:
             from kokoro_onnx import Kokoro

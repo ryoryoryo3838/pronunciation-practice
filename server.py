@@ -213,16 +213,13 @@ def _prepare_references():
 
     seen = {}
     while True:
-        if reference.engine() != "kokoro":  # a GPU model here as well as in the GUI would not fit in VRAM
-            time.sleep(5)
-            continue
         for slide, path in store.scripts().items():
             mtime = path.stat().st_mtime
             if seen.get(slide) == mtime:
                 continue
             try:
                 for i, text in enumerate(store.script_lines(path.read_text(encoding="utf-8")), 1):
-                    analyze.reference_line(text, i, "kokoro")
+                    analyze.reference_line(text, i)
                 seen[slide] = mtime
                 log.warning("model reading ready: %s", slide)
             except Exception as e:  # keep serving; retry on the next scan

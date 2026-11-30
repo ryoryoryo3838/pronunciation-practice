@@ -49,7 +49,7 @@ uv run python gui.py
 
 - 切り替えると、その声のお手本を作り直す（声ごとに別にキャッシュする）。
 - 録音の分析画面のお手本は、その録音を解析したときの声を使う。
-- Qwen3 を選んでいるあいだは、MCP サーバーは裏でお手本を作らない（GPU のメモリが足りなくなるため）。アプリで原稿を選ぶと作られる。
+- Qwen3 のモデルは、GUI・CLI・MCP サーバーで共有する。最初に必要になったとき専用のワーカー（`tts_server.py`、127.0.0.1:8796、`PRON_TTS_PORT` で変更可）が自動で起動して 1 回だけ読み込み、合成を 1 件ずつ受け付ける。10 分間依頼がなければ終了して GPU のメモリを返す（`PRON_TTS_IDLE` 秒で変更可）。ログは `~/.cache/pronunciation-practice/tts-worker.log`。
 - モデルと話者は環境変数 `PRON_QWEN3_MODEL`（既定 `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`。軽い `…-0.6B-CustomVoice` も可）と `PRON_QWEN3_SPEAKER`（既定 `Aiden`。英語の話者は `Aiden`、`Ryan`）で変えられる。
 
 ## 分析画面
