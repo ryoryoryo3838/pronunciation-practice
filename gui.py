@@ -4,19 +4,22 @@ Binds to 127.0.0.1 only. Every request needs a matching Host header and state-ch
 token, so other web pages cannot start recordings or delete takes through the browser.
 """
 
+import functools
 import json
 import os
 import secrets
+import struct
 import subprocess
 import tempfile
 import threading
 import webbrowser
+import zlib
 from pathlib import Path
 
 import uvicorn
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 import pron
@@ -103,7 +106,7 @@ def _prepare(slide: str):
 
 
 async def page(request):
-    return HTMLResponse(HTML.replace("__TOKEN__", TOKEN))
+    return HTMLResponse(HTML.replace("__TOKEN__", TOKEN).replace("__CACHE__", CACHE))
 
 
 async def api_state(request):
@@ -527,6 +530,45 @@ async def api_deck_map(request):
     return JSONResponse({"ok": True})
 
 
+# ---- offline (PWA): a service worker caches the page and what it reads; takes recorded offline wait in IndexedDB
+async def api_token(request):
+    """The page cached for offline use carries an old launch's token: it asks for the current one before posting.
+    Readable only by this origin (same Host check, no CORS), just like the token embedded in the page."""
+    return JSONResponse({"token": TOKEN}, headers={"Cache-Control": "no-store"})
+
+
+async def service_worker(request):
+    return Response(SW.replace("__CACHE__", CACHE), media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+
+async def manifest(request):
+    return JSONResponse({"name": "発音練習", "short_name": "発音練習", "start_url": "/", "scope": "/",
+                         "display": "standalone", "background_color": "#f6f5f2", "theme_color": "#f6f5f2",
+                         "icons": [{"src": f"/icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png"}
+                                   for n in (192, 512)]}, media_type="application/manifest+json")
+
+
+@functools.cache
+def _icon_png(n: int) -> bytes:
+    """The record button as an app icon (red dot on the page colour), drawn row by row: no image files to ship."""
+    bg, red, r = b"\xf6\xf5\xf2", b"\xe5\x48\x3f", n * 0.3
+    rows = []
+    for y in range(n):
+        d = r * r - (y + 0.5 - n / 2) ** 2
+        half = round(d ** 0.5) if d > 0 else 0
+        rows.append(b"\0" + bg * (n // 2 - half) + red * (2 * half) + bg * (n - n // 2 - half))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))  # noqa: E731
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+
+
+async def icon(request):
+    n = request.path_params["n"]
+    if n not in (180, 192, 512):
+        return _json_error("not found", 404)
+    return Response(_icon_png(n), media_type="image/png", headers={"Cache-Control": "max-age=86400"})
+
+
 app = Starlette(routes=[
     Route("/", _guarded(page)),
     Route("/api/state", _guarded(api_state)),
@@ -550,11 +592,17 @@ app = Starlette(routes=[
     Route("/api/decks/upload", _guarded(api_deck_upload), methods=["POST"]),
     Route("/api/decks/map", _guarded(api_deck_map), methods=["POST"]),
     Route("/deck/{name}", _guarded(deck_pdf)),
+    Route("/api/token", _guarded(api_token)),
+    Route("/sw.js", _guarded(service_worker)),
+    Route("/manifest.webmanifest", _guarded(manifest)),
+    Route("/icon-{n:int}.png", _guarded(icon)),
 ])
 
 HTML = r"""<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>発音練習レコーダー</title>
+<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="theme-color" content="#f6f5f2"><meta name="apple-mobile-web-app-capable" content="yes">
 <style>
 :root{--bg:#f6f5f2;--card:#fff;--ink:#1d1d1f;--sub:#6e6e73;--line:#e6e4df;--red:#e5483f;--red2:#c4302b;
 --ok:#2e8b57;--warn:#c77700;--shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(0,0,0,.06)}
@@ -688,9 +736,13 @@ border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--i
 .pm-map label{display:flex;gap:8px;align-items:center;font-size:13px}.pm-map label span{min-width:2.2em;color:var(--sub);text-align:right}
 .pm-map select{min-width:0;padding:6px 8px;font-size:13px}
 .pm-sum td.over{color:var(--red2);font-weight:600}
+.offbar{position:sticky;top:0;z-index:5;margin:0 0 16px;padding:8px 14px;border-radius:12px;font-size:13px;
+background:color-mix(in srgb,var(--warn) 18%,var(--card));box-shadow:var(--shadow)}
+.off .net{opacity:.4;cursor:not-allowed}
 @media (max-width:820px){.pm-grid{grid-template-columns:1fr}}
 @media (max-width:520px){.scores{grid-template-columns:repeat(2,1fr)}td.hide{display:none}}
 </style></head><body><main>
+<div class="offbar" id="offbar" role="status" hidden>オフライン：解析・原稿の修正・削除はオンラインに戻ってから。録音は端末に保存し、戻ったら送って解析します</div>
 <div id="home">
 <h1>発音練習レコーダー</h1>
 <p class="lead">原稿を選んで録音し、停止すると自動で解析します。結果はここでも ChatGPT からも見られます。</p>
@@ -698,10 +750,11 @@ border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--i
 <section class="card">
   <div class="row">
     <select id="script" aria-label="原稿"></select>
-    <button class="ghost" id="add">＋ 原稿</button>
+    <button class="ghost net" id="add">＋ 原稿</button>
     <button class="ghost" id="pm-open">発表モード</button>
     <span class="pill gpt" id="staged" hidden></span>
     <span class="pill" id="ref"></span>
+    <span class="pill" id="queue" hidden></span>
   </div>
   <div class="stage">
     <button class="rec" id="rec" aria-label="録音開始"><span class="dot"></span></button>
@@ -715,9 +768,9 @@ border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--i
   <div class="row" style="margin-bottom:6px">
     <h2 style="margin:0;flex:1">原稿</h2>
     <span class="hint" id="sc-status" style="min-height:0"></span>
-    <select id="tts" aria-label="お手本の声" hidden></select>
+    <select id="tts" class="net" aria-label="お手本の声" hidden></select>
     <button class="ghost" id="model">▶ お手本</button>
-    <button class="ghost" id="sc-edit">修正</button>
+    <button class="ghost net" id="sc-edit">修正</button>
     <button class="ghost" id="sc-cancel" hidden>取消</button>
     <button class="ghost primary" id="sc-ok" hidden>確定</button>
     <span class="zoom" role="group" aria-label="原稿の文字の大きさ"><button class="ghost zm" data-d="-1" aria-label="原稿の文字を小さく">A−</button><button class="ghost zm" data-d="1" aria-label="原稿の文字を大きく">A+</button></span>
@@ -729,6 +782,13 @@ border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--i
 <section class="card">
   <h2>録音の履歴</h2>
   <table><tbody id="history"></tbody></table>
+</section>
+
+<section class="card" id="off-card" hidden>
+  <h2>オフライン</h2>
+  <p class="lead" style="margin:0 0 10px">一度開いたものは電波がなくても見られます。「オフライン用に保存」は、選んでいる原稿のお手本・全原稿の本文・スライドの PDF をまとめて端末に保存します。録音と分析は履歴の ⤓ で 1 件ずつ保存します。</p>
+  <div class="row"><button class="ghost net" id="off-save">オフライン用に保存</button><button class="ghost net" id="off-clear">保存を消す</button><span class="pill" id="off-size"></span></div>
+  <div class="hint" id="off-status" style="text-align:left"></div>
 </section>
 </div>
 
@@ -753,7 +813,7 @@ border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--i
     <button class="ghost" id="pm-back">← 戻る</button>
     <h1 style="white-space:nowrap">発表モード</h1>
     <select id="pm-deck" aria-label="スライドの PDF" style="flex:1 1 140px;max-width:260px;min-width:0"></select>
-    <button class="ghost" id="pm-add">PDF を追加</button><input type="file" id="pm-file" accept="application/pdf,.pdf" hidden>
+    <button class="ghost net" id="pm-add">PDF を追加</button><input type="file" id="pm-file" accept="application/pdf,.pdf" hidden>
     <button class="ghost" id="pm-mapbtn" aria-expanded="false" aria-controls="pm-map">頁と原稿</button>
   </div>
   <section class="card" id="pm-map" hidden>
@@ -802,11 +862,14 @@ border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--i
 </dialog>
 </main>
 <script>
-const TOKEN="__TOKEN__";
+let TOKEN="__TOKEN__";  // replaced by freshToken() when this page came from the offline cache
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const post=(url,body)=>fetch(url,{method:"POST",headers:{"content-type":"application/json","x-token":TOKEN},
-  body:JSON.stringify(body||{})}).then(r=>r.json());
+async function post(url,body,again){
+  const r=await fetch(url,{method:"POST",headers:{"content-type":"application/json","x-token":TOKEN},
+    body:JSON.stringify(body||{})}).then(r=>r.json()).catch(()=>({error:OFF_HINT,net:true}));
+  if(r.error==="bad token"&&!again){await freshToken(); return post(url,body,1)}
+  return r}
 const fmt=s=>`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,"0")}`;
 let S=null, lastBusy=undefined, playing=null, scriptKey="", stagedAt=null, finished=null;
 
@@ -826,12 +889,17 @@ async function micStart(shared){  // shared: a stream kept open across takes (pr
   return ()=>new Promise(res=>{mr.onstop=()=>{if(!shared) stream.getTracks().forEach(t=>t.stop()); wake?.release().catch(()=>{});
     res(new Blob(chunks,{type:(mr.mimeType||mime||"audio/webm").split(";")[0]}))}; mr.stop()});
 }
-const upload=(url,blob)=>fetch(url,{method:"POST",headers:{"x-token":TOKEN,"content-type":blob.type},body:blob})
-  .then(r=>r.json()).catch(()=>({error:"送信できませんでした"}));
+async function upload(url,blob,again){  // net: the server could not be reached (the take can be queued)
+  const r=await fetch(url,{method:"POST",headers:{"x-token":TOKEN,"content-type":blob.type},body:blob})
+    .then(r=>r.json()).catch(()=>({error:"送信できませんでした",net:true}));
+  if(r.error==="bad token"&&!again){await freshToken(); return upload(url,blob,1)}
+  return r}
 setInterval(()=>{if(REC?.kind==="take") $("timer").textContent=fmt((Date.now()-REC.t0)/1000)},250);
 
 async function refresh(){
-  S=await (await fetch("/api/state")).json();
+  let r; try{r=await fetch("/api/state")}catch{return setOff(true)}  // offline before the service worker took over
+  S=await r.json(); setOff(!navigator.onLine||r.headers.get("x-sw-cache")==="1");
+  if(OFF){S.analyzing=null; S.message=""}  // the cached state is old news
   const sel=$("script"), cur=sel.value, key=S.scripts.map(s=>s.slide).join("|");
   if(key!==scriptKey){
     scriptKey=key;
@@ -860,7 +928,7 @@ async function refresh(){
   rec.disabled=!on&&(!!S.analyzing||!sc||!!REC); sel.disabled=!!REC||scEditMode;
   if(!on) $("timer").textContent=fmt(0);
   $("hint").textContent=on?"録音中 · もう一度押すと停止":
-    S.analyzing?`解析中… ${S.analyzing}`:(S.message||"ボタンを押すと録音を始めます");
+    S.analyzing?`解析中… ${S.analyzing}`:(S.message||(OFF?"オフライン：録音は端末に保存し、オンラインに戻ったら送って解析します":"ボタンを押すと録音を始めます"));
   const busy=S.analyzing||null;
   if(busy!==lastBusy){if(lastBusy&&!busy) finished=lastBusy; lastBusy=busy; loadHistory()}
 }
@@ -871,7 +939,7 @@ $("script").onchange=prepare;
 $("rec").onclick=async()=>{
   if(REC?.kind==="take"){
     const r=REC; REC=null; $("rec").disabled=true; $("hint").textContent="送信中…";
-    const res=await upload(`/api/takes?slide=${encodeURIComponent(r.slide)}`,await r.stop());
+    const res=await sendTake(r.slide,await r.stop());
     if(res.error) alert(res.error);
     return refresh();
   }
@@ -908,7 +976,7 @@ function showScores(o,id){
   $("scores").hidden=false;
 }
 async function loadHistory(){
-  const rows=await (await fetch("/api/history")).json();
+  const rows=await (await fetch("/api/history")).json(); if(!Array.isArray(rows)) return;
   // Scores only for the take that just finished, not for whatever was recorded last time.
   const done=rows.find(r=>r.id===finished);
   if(done?.overall && !REC) showScores(done.overall,done.id);
@@ -922,16 +990,21 @@ async function loadHistory(){
       <td style="text-align:right;white-space:nowrap">
       <button class="icon an" title="分析を開く" aria-label="${id} の分析を開く" data-id="${id}" ${r.status==="completed"?"":"disabled"}>分析</button>
       <button class="icon play" title="録音を再生" aria-label="${id} を再生" data-id="${id}">▶</button>
-      <button class="icon del" title="削除" aria-label="${id} を削除" data-id="${id}">🗑</button></td></tr>`}).join("")
+      <button class="icon keep net" title="オフライン用に保存" aria-label="${id} をオフライン用に保存" data-id="${id}" ${r.status==="completed"?"":"disabled"}>⤓</button>
+      <button class="icon del net" title="削除" aria-label="${id} を削除" data-id="${id}">🗑</button></td></tr>`}).join("")
     :'<tr><td class="empty">まだ録音はありません</td></tr>';
+  document.querySelectorAll("#history .keep").forEach(async b=>{
+    if(await window.caches?.match(`/api/analysis/${encodeURIComponent(b.dataset.id)}`)) b.textContent="✓"});
 }
 const parse=s=>{const [src,a,b]=s.split("|"); return [src,a?+a:0,b?+b:null]};
 $("history").onclick=async e=>{
   const b=e.target.closest("button"); if(!b) return; const id=b.dataset.id;
   if(b.classList.contains("an")) return openAnalysis(id);
   if(b.classList.contains("play")) return playSeq(b,[[`/audio/${encodeURIComponent(id)}`,0,null]]);
+  if(b.classList.contains("keep")) return keepRec(b,id);
   if(confirm(`${id} を削除しますか？\n音声と解析結果が消え、元に戻せません。`)){
     const r=await post("/api/delete",{id}); if(r.error) alert(r.error); loadHistory();
+    if(!r.error) window.caches?.open(CACHE).then(c=>["audio","api/analysis"].forEach(p=>c.delete(`/${p}/${encodeURIComponent(id)}`)));
   }
 };
 
@@ -996,7 +1069,7 @@ async function openAnalysis(id){
       <div class="ln-meta"><button class="chip lseg" data-src="${self}">▶ 自分</button>
       <button class="chip lseg" data-src="${model}" ${d.model?"":"disabled"}>▶ お手本</button>
       <button class="chip lseg" data-src="${self}" data-then="${model}" ${d.model?"":"disabled"}>▶ 続けて比べる</button>
-      <button class="chip retake" data-line="${l.line}">● この文を録り直す</button>
+      <button class="chip retake net" data-line="${l.line}">● この文を録り直す</button>
       <span>文末 ${fin(l.final)} · お手本 ${fin(l.ref_final)}</span></div>
       <div class="words">${wordsHTML(l,"orig")}</div>
       ${advice(l.advice)}<div class="rt" id="rt-${l.line}" hidden></div></section>`}).join("");
@@ -1143,7 +1216,8 @@ async function pmOpenDeck(name){
   PM.deck=PM.decks.find(d=>d.name===name)||null; PM.pdf=null; PM.err="";
   if(PM.deck) try{
     if(!pdfjsLib){pdfjsLib=await import("/pdfjs/pdf.min.mjs"); pdfjsLib.GlobalWorkerOptions.workerSrc="/pdfjs/pdf.worker.min.mjs"}
-    PM.pdf=await pdfjsLib.getDocument({url:`/deck/${encodeURIComponent(name)}`}).promise;
+    // one whole-file GET (no range requests), so the service worker can keep the PDF for offline use
+    PM.pdf=await pdfjsLib.getDocument({url:`/deck/${encodeURIComponent(name)}`,disableRange:true,disableStream:true}).promise;
   }catch(e){PM.err=`PDF を開けません: ${e.message||e}`}
   PM.n=PM.pdf?PM.pdf.numPages:pmNames().length; PM.slide=undefined;
   pmMapRows(); pmGo(1,true);
@@ -1162,7 +1236,7 @@ function pmMapRows(){
   $("pm-mapbtn").disabled=!PM.pdf; if(!PM.pdf){$("pm-map").hidden=true; return}
   const names=pmNames(), opt=(v,t,on)=>`<option value="${esc(v)}" ${on?"selected":""}>${esc(t)}</option>`;
   $("pm-maprows").innerHTML=Array.from({length:PM.n},(_,i)=>{const n=i+1, o=PM.deck.pages[n];
-    return `<label><span>${n}</span><select data-n="${n}" aria-label="${n} 頁目の原稿">${opt("*",`自動（${autoSlide(n)||"原稿なし"}）`,o===undefined)}
+    return `<label><span>${n}</span><select class="net" ${OFF?"disabled":""} data-n="${n}" aria-label="${n} 頁目の原稿">${opt("*",`自動（${autoSlide(n)||"原稿なし"}）`,o===undefined)}
       ${opt("","原稿なし",o==="")}${names.map(s=>opt(s,s,o===s)).join("")}</select></label>`}).join("");
 }
 $("pm-maprows").onchange=async e=>{
@@ -1215,8 +1289,8 @@ async function pmSend(run,seg,blobP){
   const blob=await blobP;
   if((seg.t1-seg.t0)/1000<MIN_PART){seg.note="短いので送信せず"; return pmSummary()}
   seg.note="送信中…"; pmSummary();
-  const r=await upload(`/api/takes?slide=${encodeURIComponent(seg.slide)}`,blob);
-  if(r.error) seg.note=r.error; else {seg.rid=r.id; seg.note=""}
+  const r=await sendTake(seg.slide,blob);
+  if(r.error) seg.note=r.error; else if(r.queued) seg.note="送信待ち（オンラインに戻ったら送ります）"; else {seg.rid=r.id; seg.note=""}
   pmSummary();
 }
 $("pm-rec").onclick=()=>{
@@ -1284,9 +1358,135 @@ document.addEventListener("keydown",e=>{
   if(d){e.preventDefault(); pmGo(PM.page+d)}
 });
 
+// ---- offline: the service worker (/sw.js) serves the page and what it has read; takes recorded offline wait in IndexedDB
+const CACHE="__CACHE__", OFF_HINT="オフライン：解析・原稿の修正・削除はオンラインに戻ってから";
+let OFF=null;  // null until the first /api/state answer; true when it came from the cache (or the network is down)
+function setOff(v){
+  if(v===OFF) return; OFF=v;
+  document.body.classList.toggle("off",v); $("offbar").hidden=!v;
+  document.querySelectorAll("select.net").forEach(s=>s.disabled=v);
+  if(!v) freshToken().then(flushQueue);
+}
+// controls that need the server stay visible but only point at the banner while offline
+document.addEventListener("click",e=>{if(OFF&&e.target.closest(".net")){e.preventDefault(); e.stopImmediatePropagation();
+  $("offbar").animate([{transform:"scale(1.04)"},{transform:"none"}],{duration:300})}},true);
+async function freshToken(){try{const r=await fetch("/api/token",{cache:"no-store"}); if(r.ok) TOKEN=(await r.json()).token}catch{}}
+function idb(mode,fn){return new Promise((res,rej)=>{const o=indexedDB.open("pron",1);
+  o.onupgradeneeded=()=>o.result.createObjectStore("takes",{keyPath:"id",autoIncrement:true}); o.onerror=()=>rej(o.error);
+  o.onsuccess=()=>{const db=o.result, tx=db.transaction("takes",mode), q=fn(tx.objectStore("takes"));
+    tx.oncomplete=()=>{db.close(); res(q.result)}; tx.onerror=tx.onabort=()=>{db.close(); rej(tx.error)}}})}
+// A whole take: uploaded now, or kept on the device until the server can be reached again.
+async function sendTake(slide,blob){
+  if(!OFF){const r=await upload(`/api/takes?slide=${encodeURIComponent(slide)}`,blob); if(!r.net) return r}
+  try{const buf=await blob.arrayBuffer(); await idb("readwrite",s=>s.add({t:Date.now(),slide,type:blob.type,buf}))}
+  catch(e){  // never lose a take: hand it over as a file instead
+    const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=`${slide}-${Date.now()}.${blob.type.split("/")[1]||"webm"}`; a.click();
+    return {error:`端末に保存できなかったので、ファイルとして書き出しました: ${e.message||e}`}}
+  showQueue(); return {queued:true};
+}
+let QN=0, qErr="", flushing=false;
+async function showQueue(){try{QN=await idb("readonly",s=>s.count())}catch{}
+  $("queue").hidden=!QN; $("queue").textContent=`送信待ち ${QN} 件`+(qErr?`（${qErr}）`:"")}
+async function flushQueue(){
+  if(flushing||OFF) return; flushing=true; qErr="";
+  try{for(const q of await idb("readonly",s=>s.getAll())){
+    const r=await upload(`/api/takes?slide=${encodeURIComponent(q.slide)}`,new Blob([q.buf],{type:q.type}));
+    if(r.net) break;
+    if(r.error){qErr=r.error; continue}  // kept, never dropped unsent (e.g. the script was renamed meanwhile)
+    await idb("readwrite",s=>s.delete(q.id))}}
+  catch{} finally{flushing=false; showQueue()}
+}
+addEventListener("online",()=>refresh());
+// Save for offline: the page fetches into the cache itself, so this works before the service worker controls it.
+async function keep(urls){const c=await caches.open(CACHE);
+  return (await Promise.allSettled(urls.map(u=>c.add(u)))).filter(x=>x.status==="rejected").length}
+async function offSize(){const e=await navigator.storage?.estimate?.().catch(()=>null);
+  if(e) $("off-size").textContent=`端末に保存 約 ${(e.usage/1048576).toFixed(1)} MB`}
+$("off-save").onclick=async()=>{
+  const slide=$("script").value, st=$("off-status"); st.textContent="保存中…";
+  const sc=slide?await (await fetch(`/api/scripts/${encodeURIComponent(slide)}`)).json():{};
+  const decks=await (await fetch("/api/decks")).json(), deck=PM.deck?.name||decks[0]?.name;
+  const lines=sc.lines||[], wait=lines.filter(l=>!l.ready).length;
+  const urls=["/","/api/state","/api/history","/api/decks","/pdfjs/pdf.min.mjs","/pdfjs/pdf.worker.min.mjs",
+    ...S.scripts.map(s=>`/api/scripts/${encodeURIComponent(s.slide)}`),
+    ...lines.flatMap((l,i)=>l.ready&&S.reference_available?[`/model/${encodeURIComponent(slide)}/${i+1}?v=${l.key}`]:[]),
+    ...(deck?[`/deck/${encodeURIComponent(deck)}`]:[])];
+  const bad=await keep(urls);
+  st.textContent=`保存しました（${urls.length-bad}/${urls.length} 件${deck?`・スライド ${deck}`:""}）`
+    +(wait?`。お手本 ${wait} 文は生成中のため、できてからもう一度保存してください`:""); offSize();
+};
+async function keepRec(b,id){
+  const rid=encodeURIComponent(id); b.textContent="…";
+  let bad=await keep([`/audio/${rid}`,`/api/analysis/${rid}`]);
+  const d=await (await caches.match(`/api/analysis/${rid}`))?.json();
+  if(d?.model) bad+=await keep(d.lines.map(l=>`/model-for/${rid}/${l.line}?v=${l.key}`));
+  b.textContent=bad?"!":"✓"; b.title=bad?"一部を保存できませんでした":"オフライン用に保存済み"; offSize();
+}
+$("off-clear").onclick=async()=>{
+  if(!confirm("端末に保存したお手本・録音・分析・スライドを消しますか？（送信待ちの録音は消えません）")) return;
+  await caches.delete(CACHE); await keep(["/","/pdfjs/pdf.min.mjs","/pdfjs/pdf.worker.min.mjs"]);  // the page itself stays
+  $("off-status").textContent="消しました"; offSize(); loadHistory();
+};
+if(window.caches){$("off-card").hidden=false; offSize()}
+navigator.serviceWorker?.register("/sw.js").then(()=>navigator.storage?.persist?.()).catch(()=>{});
+showQueue();
+
 refresh(); setInterval(refresh,500);
 if(location.hash.length>1) openAnalysis(decodeURIComponent(location.hash.slice(1)));
 </script></body></html>"""
+
+CACHE = "pron-v1"  # bump when the service worker's strategy changes: old caches are dropped on activate
+SW = r"""// Service worker: the page and whatever it has read stay usable offline. POSTs always go to the network.
+const CACHE="__CACHE__";
+self.addEventListener("install",e=>{self.skipWaiting();
+  e.waitUntil(caches.open(CACHE).then(c=>c.addAll(["/","/manifest.webmanifest","/icon-192.png","/icon-180.png",
+    "/pdfjs/pdf.min.mjs","/pdfjs/pdf.worker.min.mjs"])))});
+self.addEventListener("activate",e=>e.waitUntil((async()=>{
+  for(const k of await caches.keys()) if(k.startsWith("pron-")&&k!==CACHE) await caches.delete(k);
+  await self.clients.claim()})()));
+const put=(key,res)=>caches.open(CACHE).then(c=>c.put(key,res)).catch(()=>{});
+const offline=()=>new Response(JSON.stringify({error:"オフライン：まだ端末に保存されていません"}),
+  {status:503,headers:{"content-type":"application/json","x-sw-cache":"1"}});
+// the page tells a cached answer apart by this header (and then treats itself as offline)
+function mark(res){const h=new Headers(res.headers); h.set("x-sw-cache","1");
+  return new Response(res.body,{status:res.status,statusText:res.statusText,headers:h})}
+// Media elements ask for byte ranges: answer them from the whole cached file (Safari wants 206 replies).
+async function ranged(req,res){
+  const m=/^bytes=(\d*)-(\d*)$/.exec(req.headers.get("range")||""); if(!m||res.status!==200||!(m[1]||m[2])) return res;
+  const buf=await res.arrayBuffer(), n=buf.byteLength, a=m[1]?+m[1]:Math.max(0,n-m[2]), b=m[1]&&m[2]?Math.min(+m[2],n-1):n-1;
+  if(a>=n) return new Response(null,{status:416,headers:{"content-range":`bytes */${n}`}});
+  const h=new Headers(res.headers); h.set("content-range",`bytes ${a}-${b}/${n}`); h.set("content-length",String(b-a+1));
+  return new Response(buf.slice(a,b+1),{status:206,headers:h});
+}
+const whole=req=>fetch(req.url,{credentials:"same-origin"});  // without the Range header, so it can be cached
+// The same URL always holds the same bytes (?v= is the model reading's content key; a take never changes).
+async function cacheFirst(req){
+  try{let res=await caches.match(req.url);
+    if(!res){res=await whole(req); if(res.ok) await put(req.url,res.clone())}
+    return await ranged(req,res)}catch{return offline()}
+}
+// Fresh when the server answers within a few seconds, else the cached copy. Polled JSON is stored at most every 3 s.
+const stored={};
+async function networkFirst(key,get){
+  const net=get().then(res=>{
+    if(res.ok&&!(Date.now()-(stored[key]||0)<3000)){stored[key]=Date.now(); put(key,res.clone())}
+    return res}); net.catch(()=>{});
+  const cached=()=>caches.match(key).then(r=>r&&mark(r));
+  try{return (await Promise.race([net,new Promise(r=>setTimeout(r,4000))]))||(await cached())||await net}
+  catch{return (await cached())||offline()}
+}
+self.addEventListener("fetch",e=>{
+  const req=e.request, u=new URL(req.url), p=u.pathname;
+  if(req.method!=="GET"||u.origin!==location.origin) return;
+  // the page: fresh when online (it carries this launch's token), the cached copy offline
+  if(req.mode==="navigate"){if(p==="/") e.respondWith(networkFirst("/",()=>fetch(req))); return}
+  if(/^\/(pdfjs|model|model-for|audio)\//.test(p)||/^\/(manifest\.webmanifest|icon-\d+\.png)$/.test(p))
+    return e.respondWith(cacheFirst(req));
+  // a deck can be re-uploaded under the same name
+  if(p.startsWith("/deck/")) return e.respondWith(networkFirst(req.url,()=>whole(req)).then(r=>ranged(req,r)));
+  if(p.startsWith("/api/")&&p!=="/api/token") return e.respondWith(networkFirst(req.url,()=>fetch(req)));
+});
+"""
 
 
 def main():
