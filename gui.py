@@ -43,6 +43,7 @@ MAX_UPLOAD = 100 * 1024 * 1024  # ~1.5 h of 128 kbit/s Opus
 TOKEN = secrets.token_urlsafe(24)
 state = {"analyzing": None, "message": "", "preparing": set(), "again": set()}
 lock = threading.Lock()
+ANALYSE = threading.Lock()  # per-part takes of a presentation run arrive back to back: analyse one at a time
 
 
 def _audio(path):
@@ -175,12 +176,14 @@ async def api_take(request):
     def work():
         con = store.connect()  # sqlite connections stay in the thread that made them
         try:
-            pron._analyse(con, rid, script, audio)
+            with ANALYSE:
+                pron._analyse(con, rid, script, audio)
             state["message"] = f"{rid} の解析が終わりました"
         except (Exception, SystemExit) as e:
             state["message"] = f"解析に失敗: {e}"
         finally:
-            state["analyzing"] = None
+            if state["analyzing"] == rid:  # a later take may still be queued behind this one
+                state["analyzing"] = None
 
     threading.Thread(target=work, daemon=True).start()
     _prepare(slide)
@@ -407,8 +410,10 @@ async def api_script_save(request):
     for p in (await request.json()).get("parts", []):
         # a line edited into two sentences becomes two lines (one model reading each)
         lines = store.script_lines(store.one_sentence_per_line("\n".join(str(x).strip() for x in p.get("lines", []))))
+        # the heading stays as a note: presentation mode reads a target time like 「（約0:36）」 from it
+        notes = [f"# {' '.join(str(p['title']).split())}"] if p.get("title") else []
         try:
-            store.save_script(str(p.get("slide_id", "")), "\n".join(lines) + "\n")
+            store.save_script(str(p.get("slide_id", "")), "\n".join(notes + lines) + "\n")
         except ValueError as e:
             return _json_error(f"{p.get('slide_id')}: {e}")
         saved.append(p["slide_id"])
@@ -442,6 +447,67 @@ async def api_script_get(request):
         for t in store.script_lines(text)]})
 
 
+# ---- presentation mode: the talk's slide PDF (shown with the vendored pdf.js) and a page -> script mapping
+PDFJS = Path(__file__).parent / "vendor" / "pdfjs"
+MAX_PDF = 200 * 1024 * 1024
+
+
+def _deck_pages(name: str) -> dict:
+    """Overrides of the default mapping (page n -> the script named 'nn-...'): {"3": "", "5": "04-results"}."""
+    path = store.SLIDES / f"{name}.deck.json"
+    return json.loads(path.read_text(encoding="utf-8")).get("pages", {}) if path.exists() else {}
+
+
+async def pdfjs(request):
+    name = request.path_params["file"]
+    if name not in ("pdf.min.mjs", "pdf.worker.min.mjs"):
+        return _json_error("not found", 404)
+    return FileResponse(PDFJS / name, media_type="text/javascript")
+
+
+async def api_decks(request):
+    decks = sorted(store.SLIDES.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return JSONResponse([{"name": p.stem, "pages": _deck_pages(p.stem)} for p in decks
+                         if store.SLIDE_ID.fullmatch(p.stem)])
+
+
+async def api_deck_upload(request):
+    name = request.query_params.get("name", "")
+    if not store.SLIDE_ID.fullmatch(name):
+        return _json_error("名前は英数字と - _ だけにしてください")
+    if int(request.headers.get("content-length") or 0) > MAX_PDF:
+        return _json_error("PDF が大きすぎます")
+    body = await request.body()
+    if not body.startswith(b"%PDF-") or len(body) > MAX_PDF:
+        return _json_error("PDF ではないか、大きすぎます")
+    store.SLIDES.mkdir(parents=True, exist_ok=True)
+    tmp = store.SLIDES / f".{name}.{os.getpid()}.pdf.tmp"
+    tmp.write_bytes(body)
+    tmp.replace(store.SLIDES / f"{name}.pdf")
+    return JSONResponse({"name": name})
+
+
+async def deck_pdf(request):
+    name = request.path_params["name"]
+    path = store.SLIDES / f"{name}.pdf"
+    if not store.SLIDE_ID.fullmatch(name) or not path.exists():
+        return _json_error("not found", 404)
+    return FileResponse(path, media_type="application/pdf", headers={"Cache-Control": "no-cache"})
+
+
+async def api_deck_map(request):
+    body = await request.json()
+    name, pages = str(body.get("name", "")), body.get("pages")
+    if not store.SLIDE_ID.fullmatch(name) or not (store.SLIDES / f"{name}.pdf").exists():
+        return _json_error("not found", 404)
+    known = store.scripts()
+    if not isinstance(pages, dict) or not all(k.isdigit() and isinstance(v, str) and (v == "" or v in known) for k, v in pages.items()):
+        return _json_error("頁と原稿の対応が正しくありません")
+    (store.SLIDES / f"{name}.deck.json").write_text(json.dumps({"pages": pages}, ensure_ascii=False, indent=1),
+                                                    encoding="utf-8")
+    return JSONResponse({"ok": True})
+
+
 app = Starlette(routes=[
     Route("/", _guarded(page)),
     Route("/api/state", _guarded(api_state)),
@@ -459,6 +525,11 @@ app = Starlette(routes=[
     Route("/api/scripts/edit", _guarded(api_script_edit), methods=["POST"]),
     Route("/api/scripts/{slide}", _guarded(api_script_get)),
     Route("/model-for/{rid}/{line:int}", _guarded(model_for_recording)),
+    Route("/pdfjs/{file}", _guarded(pdfjs)),
+    Route("/api/decks", _guarded(api_decks)),
+    Route("/api/decks/upload", _guarded(api_deck_upload), methods=["POST"]),
+    Route("/api/decks/map", _guarded(api_deck_map), methods=["POST"]),
+    Route("/deck/{name}", _guarded(deck_pdf)),
 ])
 
 HTML = r"""<!doctype html>
@@ -574,6 +645,28 @@ polyline.refc{stroke:var(--sub);stroke-width:2;stroke-dasharray:4 3}
 line.mid{stroke:var(--line);stroke-width:1}
 .icon.an{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:3px 10px}.icon.an:disabled{opacity:.35;cursor:default}
 .err{color:var(--red2);font-size:12px}
+main:has(#present:not([hidden])){max-width:1180px}
+.pm-bar{display:flex;gap:18px;align-items:center;flex-wrap:wrap;padding:14px 18px}
+.rec.small{width:64px;height:64px;border-width:4px}.rec.small .dot{width:32px;height:32px}
+.rec.small.on .dot{width:22px;height:22px;border-radius:6px}
+.pm-t{display:flex;flex-direction:column;align-items:center;min-width:64px}
+.pm-t b{font-size:26px;font-weight:300;font-variant-numeric:tabular-nums;line-height:1.2}.pm-t span{font-size:12px;color:var(--sub)}
+.pm-t.over b{color:var(--red2);font-weight:600}
+.pm-bar .hint{flex:1;min-width:180px;text-align:left}
+.pm-grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:20px;align-items:start;margin-bottom:20px}
+.pm-stage{position:relative;background:var(--card);border-radius:18px;box-shadow:var(--shadow);overflow:hidden;cursor:pointer;
+display:grid;place-items:center;min-height:180px;user-select:none;-webkit-user-select:none;touch-action:manipulation}
+.pm-stage canvas{display:block;max-width:100%}
+.pm-empty{color:var(--sub);font-size:13px;padding:24px;text-align:center}
+.pm-nav{position:absolute;top:50%;transform:translateY(-50%);font-size:22px;width:36px;height:56px;border-radius:10px;
+border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--ink);cursor:pointer;opacity:.7}
+.pm-nav:hover{opacity:1}.pm-nav.prev{left:6px}.pm-nav.next{right:6px}
+.pm-script{margin:0}.pm-script .sc{padding:6px 0 0}.pm-script .sc.none{color:var(--sub);font-size:16px}
+.pm-map{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 16px;margin-top:8px}
+.pm-map label{display:flex;gap:8px;align-items:center;font-size:13px}.pm-map label span{min-width:2.2em;color:var(--sub);text-align:right}
+.pm-map select{min-width:0;padding:6px 8px;font-size:13px}
+.pm-sum td.over{color:var(--red2);font-weight:600}
+@media (max-width:820px){.pm-grid{grid-template-columns:1fr}}
 @media (max-width:520px){.scores{grid-template-columns:repeat(2,1fr)}td.hide{display:none}}
 </style></head><body><main>
 <div id="home">
@@ -584,6 +677,7 @@ line.mid{stroke:var(--line);stroke-width:1}
   <div class="row">
     <select id="script" aria-label="原稿"></select>
     <button class="ghost" id="add">＋ 原稿</button>
+    <button class="ghost" id="pm-open">発表モード</button>
     <span class="pill gpt" id="staged" hidden></span>
     <span class="pill" id="ref"></span>
   </div>
@@ -630,6 +724,42 @@ line.mid{stroke:var(--line);stroke-width:1}
   <i style="color:#2f6fde">━</i>自分のピッチ <i>┅</i>お手本のピッチ（どちらも各自の行内中央値からの半音） ‖ ポーズ（秒）</p>
   <div id="an-lines"></div>
 </div>
+
+<div id="present" hidden>
+  <div class="top">
+    <button class="ghost" id="pm-back">← 戻る</button>
+    <h1 style="white-space:nowrap">発表モード</h1>
+    <select id="pm-deck" aria-label="スライドの PDF" style="flex:1 1 140px;max-width:260px;min-width:0"></select>
+    <button class="ghost" id="pm-add">PDF を追加</button><input type="file" id="pm-file" accept="application/pdf,.pdf" hidden>
+    <button class="ghost" id="pm-mapbtn" aria-expanded="false" aria-controls="pm-map">頁と原稿</button>
+  </div>
+  <section class="card" id="pm-map" hidden>
+    <h2 style="margin:0">頁と原稿の対応</h2>
+    <p class="lead" style="margin:4px 0 0">自動では n 頁目に番号 n の原稿（01-cover など）を出します。違う頁だけ選び直してください（すぐ保存）。</p>
+    <div class="pm-map" id="pm-maprows"></div>
+  </section>
+  <section class="card pm-bar">
+    <button class="rec small" id="pm-rec" aria-label="通し練習を開始"><span class="dot"></span></button>
+    <div class="pm-t"><b id="pm-total">0:00</b><span>全体</span></div>
+    <div class="pm-t" id="pm-part-box"><b id="pm-part">0:00</b><span id="pm-target">このパート</span></div>
+    <span class="hint" id="pm-hint" aria-live="polite"></span>
+  </section>
+  <div class="pm-grid">
+    <div class="pm-stage" id="pm-stage" title="左半分で前へ、右半分で次へ">
+      <div class="pm-empty" id="pm-empty">「PDF を追加」でスライドを表示します（PDF がなければ原稿の順にめくります）</div>
+      <button class="pm-nav prev" id="pm-prev" aria-label="前の頁">‹</button>
+      <button class="pm-nav next" id="pm-next" aria-label="次の頁">›</button>
+    </div>
+    <section class="card pm-script">
+      <div class="row"><h2 style="margin:0;flex:1" id="pm-name"></h2><span class="pill" id="pm-page"></span><span class="pill" id="pm-ref"></span></div>
+      <div class="sc big" id="pm-text"></div>
+    </section>
+  </div>
+  <section class="card pm-sum" id="pm-sum" hidden>
+    <h2 id="pm-sum-title">今回の通し</h2>
+    <table><tbody id="pm-rows"></tbody></table>
+  </section>
+</div>
 <audio id="player"></audio>
 <dialog id="dlg">
   <form method="dialog" class="dlg">
@@ -659,17 +789,18 @@ let S=null, lastBusy=undefined, playing=null, scriptKey="", stagedAt=null, finis
 
 // ---- microphone: recorded in this browser (PC or phone) and uploaded when stopped
 let REC=null;  // {kind:"take"|"retake", t0, stop, slide?, line?}
-async function micStart(){
+// raw signal: browser noise suppression / AGC would distort what is being measured
+const MIC={audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}};
+async function micStart(shared){  // shared: a stream kept open across takes (presentation mode); its owner stops it
   if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)
     throw new Error("このページではマイクを使えません。localhost か、tailscale serve の https:// の URL で開いてください");
-  // raw signal: browser noise suppression / AGC would distort what is being measured
-  const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}});
+  const stream=shared||await navigator.mediaDevices.getUserMedia(MIC);
   const mime=["audio/webm;codecs=opus","audio/mp4","audio/ogg;codecs=opus","audio/webm"].find(t=>MediaRecorder.isTypeSupported(t));
   const mr=new MediaRecorder(stream,mime?{mimeType:mime,audioBitsPerSecond:128000}:{}), chunks=[];
   mr.ondataavailable=e=>{if(e.data.size) chunks.push(e.data)};
   mr.start(1000);
   let wake=null; try{wake=await navigator.wakeLock?.request("screen")}catch{}  // keep a phone screen on through a long take
-  return ()=>new Promise(res=>{mr.onstop=()=>{stream.getTracks().forEach(t=>t.stop()); wake?.release().catch(()=>{});
+  return ()=>new Promise(res=>{mr.onstop=()=>{if(!shared) stream.getTracks().forEach(t=>t.stop()); wake?.release().catch(()=>{});
     res(new Blob(chunks,{type:(mr.mimeType||mime||"audio/webm").split(";")[0]}))}; mr.stop()});
 }
 const upload=(url,blob)=>fetch(url,{method:"POST",headers:{"x-token":TOKEN,"content-type":blob.type},body:blob})
@@ -779,7 +910,8 @@ $("history").onclick=async e=>{
 let mode="both", AN=null;
 document.querySelectorAll(".seg .chip").forEach(c=>c.onclick=()=>{
   mode=c.dataset.mode; document.querySelectorAll(".seg .chip").forEach(x=>x.classList.toggle("on",x===c))});
-$("back").onclick=()=>{stopPlay(); $("analysis").hidden=true; $("home").hidden=false; location.hash=""};
+let anBack="home";  // the view the analysis was opened from (home, or the presentation summary)
+$("back").onclick=()=>{stopPlay(); $("analysis").hidden=true; $(anBack).hidden=false; anBack="home"; location.hash=""};
 const Y=(v,lo,hi)=>52-Math.min(1,Math.max(0,(v-lo)/(hi-lo||1)))*48;  // 56px band; outliers clip to the edge
 // Scale per line on the 5th-95th percentile, at least 4 semitones, so one spike does not flatten the rest.
 function scale(vals){
@@ -949,6 +1081,175 @@ $("sc-ok").onclick=async()=>{
 $("big").onchange=()=>{$("sc-text").classList.toggle("big",$("big").checked); try{localStorage.big=$("big").checked?"1":""}catch{}};
 try{if(localStorage.big){$("big").checked=true;$("sc-text").classList.add("big")}}catch{}
 setInterval(()=>loadScript(false),2000);  // picks up readiness and edits made elsewhere (ChatGPT, editor)
+
+// ---- presentation mode: slide PDF + the current page's script; a page turn closes the part's take and starts the next
+let pdfjsLib=null;
+const PM={decks:[],deck:null,pdf:null,n:0,page:1,slide:undefined,run:null,last:null,q:Promise.resolve(),targets:{}};
+const MIN_PART=2;  // seconds; shorter parts (flipping past a page) are not sent for analysis
+const pmNames=()=>S?S.scripts.map(s=>s.slide):[];
+function autoSlide(n){const p=String(n).padStart(2,"0")+"-"; return pmNames().find(s=>s.startsWith(p))||null}
+function pageSlide(n){
+  const names=pmNames();
+  if(!PM.pdf) return names[n-1]||null;  // no PDF: page through the scripts in order
+  const o=PM.deck.pages[n];
+  return o===undefined?autoSlide(n):(names.includes(o)?o:null);
+}
+$("pm-open").onclick=async()=>{
+  if(REC||scEditMode) return; stopPlay();
+  $("home").hidden=true; $("present").hidden=false; window.scrollTo(0,0); await pmDecks();
+};
+$("pm-back").onclick=()=>{if(PM.run) return; $("present").hidden=true; $("home").hidden=false};
+async function pmDecks(pick){
+  PM.decks=await (await fetch("/api/decks")).json();
+  $("pm-deck").innerHTML=PM.decks.map(d=>`<option>${esc(d.name)}</option>`).join("")||'<option value="">PDF なし</option>';
+  const name=pick||PM.deck?.name;
+  if(PM.decks.some(d=>d.name===name)) $("pm-deck").value=name;
+  await pmOpenDeck($("pm-deck").value);
+}
+async function pmOpenDeck(name){
+  PM.deck=PM.decks.find(d=>d.name===name)||null; PM.pdf=null; PM.err="";
+  if(PM.deck) try{
+    if(!pdfjsLib){pdfjsLib=await import("/pdfjs/pdf.min.mjs"); pdfjsLib.GlobalWorkerOptions.workerSrc="/pdfjs/pdf.worker.min.mjs"}
+    PM.pdf=await pdfjsLib.getDocument({url:`/deck/${encodeURIComponent(name)}`}).promise;
+  }catch(e){PM.err=`PDF を開けません: ${e.message||e}`}
+  PM.n=PM.pdf?PM.pdf.numPages:pmNames().length; PM.slide=undefined;
+  pmMapRows(); pmGo(1,true);
+}
+$("pm-deck").onchange=()=>pmOpenDeck($("pm-deck").value);
+$("pm-add").onclick=()=>$("pm-file").click();
+$("pm-file").onchange=async()=>{
+  const f=$("pm-file").files[0]; if(!f) return; $("pm-file").value="";
+  const name=f.name.replace(/\.pdf$/i,"").replace(/[^A-Za-z0-9_-]+/g,"-").replace(/^[-_]+|-+$/g,"").slice(0,64)||"deck";
+  const r=await upload(`/api/decks/upload?name=${encodeURIComponent(name)}`,f.type?f:new Blob([f],{type:"application/pdf"}));
+  if(r.error) return alert(r.error);
+  await pmDecks(r.name);
+};
+$("pm-mapbtn").onclick=()=>{const m=$("pm-map"); m.hidden=!m.hidden; $("pm-mapbtn").setAttribute("aria-expanded",String(!m.hidden))};
+function pmMapRows(){
+  $("pm-mapbtn").disabled=!PM.pdf; if(!PM.pdf){$("pm-map").hidden=true; return}
+  const names=pmNames(), opt=(v,t,on)=>`<option value="${esc(v)}" ${on?"selected":""}>${esc(t)}</option>`;
+  $("pm-maprows").innerHTML=Array.from({length:PM.n},(_,i)=>{const n=i+1, o=PM.deck.pages[n];
+    return `<label><span>${n}</span><select data-n="${n}" aria-label="${n} 頁目の原稿">${opt("*",`自動（${autoSlide(n)||"原稿なし"}）`,o===undefined)}
+      ${opt("","原稿なし",o==="")}${names.map(s=>opt(s,s,o===s)).join("")}</select></label>`}).join("");
+}
+$("pm-maprows").onchange=async e=>{
+  const n=e.target.dataset.n; if(e.target.value==="*") delete PM.deck.pages[n]; else PM.deck.pages[n]=e.target.value;
+  const r=await post("/api/decks/map",{name:PM.deck.name,pages:PM.deck.pages}); if(r.error) alert(r.error);
+  pmGo(PM.page);
+};
+// Each page is drawn into a fresh canvas and swapped in, so a quick second turn never fights over one canvas.
+let pmDraw=0;
+async function pmRender(){
+  const stage=$("pm-stage"), old=stage.querySelector("canvas"), t=++pmDraw;
+  $("pm-empty").hidden=!!PM.pdf; if(!PM.pdf){old?.remove(); return}
+  const page=await PM.pdf.getPage(PM.page), v=page.getViewport({scale:1});
+  const w=stage.clientWidth, h=Math.max(200,innerHeight*.72), css=Math.min(w/v.width,h/v.height), dpr=devicePixelRatio||1;
+  const vp=page.getViewport({scale:css*dpr}), c=document.createElement("canvas");
+  c.width=Math.floor(vp.width); c.height=Math.floor(vp.height); c.style.width=`${Math.floor(v.width*css)}px`;
+  c.setAttribute("role","img"); c.setAttribute("aria-label",`スライド ${PM.page} 頁`);
+  try{await page.render({canvasContext:c.getContext("2d"),canvas:c,viewport:vp}).promise}catch{return}
+  if(t!==pmDraw) return;
+  if(old) old.replaceWith(c); else stage.prepend(c);
+}
+let pmResize=null; addEventListener("resize",()=>{clearTimeout(pmResize); pmResize=setTimeout(()=>{if(!$("present").hidden) pmRender()},200)});
+function pmGo(n,redraw){
+  n=Math.max(1,Math.min(PM.n||1,n)); if(n===PM.page&&!redraw&&pageSlide(n)===PM.slide) return;
+  if(n!==PM.page||redraw){PM.page=n; pmRender()}
+  $("pm-page").textContent=PM.n?`${n} / ${PM.n} 頁`:"";
+  const slide=pageSlide(n); if(slide===PM.slide) return;
+  PM.slide=slide; pmShowScript(); if(slide) post("/api/prepare",{slide});
+  const run=PM.run; if(run) PM.q=PM.q.then(()=>pmSwitch(run,slide));
+}
+async function pmShowScript(){
+  const slide=PM.slide, t=$("pm-text"); $("pm-name").textContent=slide||"原稿なし";
+  if(!slide){t.classList.add("none"); t.textContent="この頁には原稿がありません"+(PM.run?"（録音は一時停止）":""); return}
+  const d=await (await fetch(`/api/scripts/${encodeURIComponent(slide)}`)).json(); if(d.error||slide!==PM.slide) return;
+  t.classList.remove("none"); t.textContent=d.lines.map(l=>l.text).join("\n");
+  const m=d.text.match(/^\s*#.*約\s*(\d+)\s*[:：]\s*(\d{2})/m);  // heading note like "# 1. Cover（約0:36）"
+  PM.targets[slide]=m?+m[1]*60+ +m[2]:null;
+}
+// The take of the part just left is stopped and uploaded; the next part (if it has a script) starts recording at once.
+function pmClose(run){
+  const seg=run.segs.at(-1); if(!seg) return; seg.t1=Date.now();
+  if(seg.stop){const blob=seg.stop(); seg.stop=null; pmSend(run,seg,blob); return blob}
+}
+async function pmSwitch(run,slide){
+  if(run.t1) return; pmClose(run);
+  const seg={slide,page:PM.page,t0:Date.now(),t1:null,rid:null,note:slide?"":"原稿なし"}; run.segs.push(seg);
+  if(slide) try{seg.stop=await micStart(run.stream)}catch(e){seg.note="録音できませんでした"; PM.err=e.message||String(e)}
+}
+async function pmSend(run,seg,blobP){
+  const blob=await blobP;
+  if((seg.t1-seg.t0)/1000<MIN_PART){seg.note="短いので送信せず"; return pmSummary()}
+  seg.note="送信中…"; pmSummary();
+  const r=await upload(`/api/takes?slide=${encodeURIComponent(seg.slide)}`,blob);
+  if(r.error) seg.note=r.error; else {seg.rid=r.id; seg.note=""}
+  pmSummary();
+}
+$("pm-rec").onclick=()=>{
+  if(PM.run){const run=PM.run; PM.run=null;
+    PM.q=PM.q.then(async()=>{const last=pmClose(run); run.t1=Date.now(); REC=null; pmSummary();
+      await last; run.stream?.getTracks().forEach(t=>t.stop()); run.wake?.release().catch(()=>{})});
+    return pmUI()}
+  if(REC) return;
+  stopPlay(); PM.err=""; const run=PM.run={t0:Date.now(),t1:null,segs:[]}; PM.last=run; REC={kind:"present"};
+  // one microphone stream for the whole run: parts follow each other without a gap or a new permission prompt
+  PM.q=PM.q.then(async()=>{
+    try{run.stream=await navigator.mediaDevices.getUserMedia(MIC); run.wake=await navigator.wakeLock?.request("screen")}catch{}
+    run.t0=Date.now(); await pmSwitch(run,PM.slide)});
+  pmShowScript(); pmUI();
+};
+function pmUI(){
+  const on=!!PM.run, r=$("pm-rec");
+  r.classList.toggle("on",on); r.setAttribute("aria-label",on?"通し練習を終了":"通し練習を開始");
+  $("pm-deck").disabled=on; $("pm-add").disabled=on; $("pm-back").disabled=on;
+  if(on) $("pm-sum").hidden=true;
+}
+const pmFmt=s=>s==null?"":fmt(s);
+setInterval(()=>{
+  if($("present").hidden) return;
+  const run=PM.run, seg=run?.segs.at(-1), now=Date.now(), target=PM.slide?PM.targets[PM.slide]:null;
+  $("pm-total").textContent=fmt(run?(now-run.t0)/1000:0);
+  const part=seg?(now-seg.t0)/1000:0; $("pm-part").textContent=fmt(part);
+  $("pm-target").textContent=target?`このパート / 目安 ${fmt(target)}`:"このパート";
+  $("pm-part-box").classList.toggle("over",!!(run&&target&&part>target));
+  const sc=S?.scripts.find(s=>s.slide===PM.slide);
+  $("pm-ref").hidden=!sc||!S.reference_available;
+  if(sc) $("pm-ref").textContent=sc.reference_ready===sc.lines?"お手本 準備完了":`お手本 生成中 ${sc.reference_ready}/${sc.lines}`;
+  const hint=PM.err||(run?(seg?.stop?`録音中 · ${PM.slide} · 頁をめくると次のパートへ`:
+    PM.slide?(seg?.note||"録音を準備中…"):"原稿なしの頁 · 録音は一時停止"):
+    "● で通し練習を始めます。頁をめくるとパートごとに録音を区切って解析します");
+  if($("pm-hint").textContent!==hint) $("pm-hint").textContent=hint;
+},250);
+// After a run: each part with its time (against the target) and its score once analysed.
+let pmHist={};
+async function pmSummary(){
+  const run=PM.last; if(!run||PM.run) return;
+  if(run.segs.some(s=>s.rid&&!["completed","failed"].includes(pmHist[s.rid]?.status)))
+    for(const r of await (await fetch("/api/history")).json()) pmHist[r.id]=r;
+  $("pm-sum-title").textContent=`今回の通し · 全体 ${fmt((run.t1-run.t0)/1000)}`;
+  $("pm-rows").innerHTML=run.segs.map(s=>{
+    const sec=(s.t1-s.t0)/1000, tg=s.slide?PM.targets[s.slide]:null, h=s.rid&&pmHist[s.rid];
+    const score=h?.overall?(h.overall.total*100).toFixed(0):"–";
+    const st=s.note||(h?{completed:"",failed:"失敗",analyzing:"解析中…",recording:"解析待ち…"}[h.status]:"解析待ち…");
+    return `<tr><td class="hide">${s.page} 頁</td><td>${esc(s.slide||"原稿なし")}${st?`<div class="err" style="color:var(--sub)">${esc(st)}</div>`:""}</td>
+      <td class="num ${tg&&sec>tg?"over":""}">${fmt(sec)}${tg?`<div class="seg-label">目安 ${fmt(tg)}</div>`:""}</td>
+      <td class="num">${score}</td><td style="text-align:right">${s.rid?`<button class="icon an" data-id="${esc(s.rid)}" ${h?.status==="completed"?"":"disabled"}
+      aria-label="${esc(s.rid)} の分析を開く">分析</button>`:""}</td></tr>`}).join("")||'<tr><td class="empty">パートがありません</td></tr>';
+  $("pm-sum").hidden=false;
+}
+setInterval(()=>{if(!$("present").hidden&&PM.last&&!PM.run&&PM.last.segs.some(s=>s.rid&&!["completed","failed"].includes(pmHist[s.rid]?.status))) pmSummary()},1500);
+$("pm-rows").onclick=e=>{const b=e.target.closest("button.an"); if(!b) return; anBack="present"; $("present").hidden=true; openAnalysis(b.dataset.id)};
+// Page turns: tap the left/right half, the ‹ › buttons, or the keys a presentation clicker sends.
+$("pm-stage").onclick=e=>{const r=$("pm-stage").getBoundingClientRect(); pmGo(PM.page+(e.clientX-r.left<r.width/2?-1:1))};
+$("pm-prev").onclick=e=>{e.stopPropagation(); pmGo(PM.page-1)};
+$("pm-next").onclick=e=>{e.stopPropagation(); pmGo(PM.page+1)};
+document.addEventListener("keydown",e=>{
+  if($("present").hidden||$("dlg").open||e.altKey||e.ctrlKey||e.metaKey||e.target.closest("input,select,textarea")) return;
+  if(e.key===" "&&e.target.closest("button")) return;  // space still presses a focused button
+  const d={ArrowRight:1,ArrowDown:1,PageDown:1," ":1,ArrowLeft:-1,ArrowUp:-1,PageUp:-1}[e.key];
+  if(d){e.preventDefault(); pmGo(PM.page+d)}
+});
 
 refresh(); setInterval(refresh,500);
 if(location.hash.length>1) openAnalysis(decodeURIComponent(location.hash.slice(1)));
