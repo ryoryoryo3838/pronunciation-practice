@@ -650,7 +650,8 @@ button.primary,button.primary:hover{background:var(--ink);color:var(--card);bord
 button.primary:hover{opacity:.85}
 .sc{outline:0;border-radius:12px;padding:10px 12px;line-height:1.8;white-space:pre-wrap}
 .sc.editing{background:var(--bg);cursor:text;box-shadow:0 0 0 2px color-mix(in srgb,#2f6fde 40%,transparent)}
-.sc.big{font-size:24px;line-height:1.7;font-weight:500}
+.sc{font-size:calc(15px*var(--sc,1))}.sc.big{font-size:calc(24px*var(--sc,1));line-height:1.7;font-weight:500}
+.zoom{display:inline-flex;gap:4px}.zm{padding:4px 10px!important;font-size:13px!important;min-width:40px}
 .chip.retake{color:var(--red2);border-color:color-mix(in srgb,var(--red) 35%,var(--line))}
 .chip.retake.on{background:var(--red);color:#fff;border-color:var(--red);animation:pulse 1.6s infinite}
 .rt{margin-top:14px;padding:14px;border-radius:14px;background:var(--bg)}
@@ -719,7 +720,7 @@ border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--i
     <button class="ghost" id="sc-edit">修正</button>
     <button class="ghost" id="sc-cancel" hidden>取消</button>
     <button class="ghost primary" id="sc-ok" hidden>確定</button>
-    <label class="chk"><input type="checkbox" id="big"> 大きく表示</label>
+    <span class="zoom" role="group" aria-label="原稿の文字の大きさ"><button class="ghost zm" data-d="-1" aria-label="原稿の文字を小さく">A−</button><button class="ghost zm" data-d="1" aria-label="原稿の文字を大きく">A+</button></span>
   </div>
   <p class="lead" id="sc-help" style="margin:0 0 8px">「修正」で本文を直し、「確定」で保存します。内容が変わった文はお手本を作り直します。</p>
   <div class="sc" id="sc-text" spellcheck="true" role="textbox" aria-multiline="true" aria-readonly="true" aria-label="原稿の本文"></div>
@@ -773,7 +774,7 @@ border:0;background:color-mix(in srgb,var(--card) 75%,transparent);color:var(--i
       <button class="pm-nav next" id="pm-next" aria-label="次の頁">›</button>
     </div>
     <section class="card pm-script">
-      <div class="row"><h2 style="margin:0;flex:1" id="pm-name"></h2><span class="pill" id="pm-page"></span><span class="pill" id="pm-ref"></span></div>
+      <div class="row"><h2 style="margin:0;flex:1" id="pm-name"></h2><span class="pill" id="pm-page"></span><span class="pill" id="pm-ref"></span><span class="zoom" role="group" aria-label="原稿の文字の大きさ"><button class="ghost zm" data-d="-1" aria-label="原稿の文字を小さく">A−</button><button class="ghost zm" data-d="1" aria-label="原稿の文字を大きく">A+</button></span></div>
       <div class="sc big" id="pm-text"></div>
     </section>
   </div>
@@ -1106,8 +1107,12 @@ $("sc-ok").onclick=async()=>{
   setTimeout(()=>$("sc-status").textContent="",4000);
   setEdit(false); scriptKey=""; await loadScript(true);
 };
-$("big").onchange=()=>{$("sc-text").classList.toggle("big",$("big").checked); try{localStorage.big=$("big").checked?"1":""}catch{}};
-try{if(localStorage.big){$("big").checked=true;$("sc-text").classList.add("big")}}catch{}
+// script text size: A−/A+ on the home card and in presentation mode share one scale (remembered per browser)
+let scScale=1; try{scScale=+localStorage.scScale||1}catch{}
+function setScale(v){scScale=Math.min(2.5,Math.max(0.6,Math.round(v*100)/100));
+  document.documentElement.style.setProperty("--sc",scScale); try{localStorage.scScale=scScale}catch{}}
+setScale(scScale);
+document.addEventListener("click",e=>{const b=e.target.closest(".zm"); if(b) setScale(scScale+0.15*b.dataset.d)});
 setInterval(()=>loadScript(false),2000);  // picks up readiness and edits made elsewhere (ChatGPT, editor)
 
 // ---- presentation mode: slide PDF + the current page's script; a page turn closes the part's take and starts the next
